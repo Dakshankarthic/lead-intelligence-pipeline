@@ -1,4 +1,4 @@
-# Lead Engine â€” Hybrid RAG
+# Lead Engine Hybrid RAG
 
 **Module 03 Â· Hybrid Retrieval and Context Engine**
 **Module maintainer:** Medwin Manuel
