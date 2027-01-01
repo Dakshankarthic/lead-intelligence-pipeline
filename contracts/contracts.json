@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Automated B2B Lead Intelligence Shared Contracts",
+  "version": "1.0.0",
+  "definitions": {
+    "RawRecord": {
+      "type": "object",
+      "required": ["record_id", "source", "raw_text", "company_hint", "address", "content_hash", "fetched_at"],
+      "properties": {
+        "record_id": { "type": "string" },
+        "source": { "type": "string" },
+        "raw_text": { "type": "string" },
+        "company_hint": { "type": ["string", "null"] },
+        "address": { "type": ["string", "null"] },
+        "content_hash": { "type": "string", "description": "Lowercase SHA-256 hex digest" },
+        "fetched_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "MatchedLead": {
+      "type": "object",
+      "required": ["record_id", "business_id", "match_confidence", "priority_score", "reason_codes"],
+      "properties": {
+        "record_id": { "type": "string" },
+        "business_id": { "type": ["string", "null"] },
+        "match_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "priority_score": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "reason_codes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ContextChunks": {
+      "type": "object",
+      "required": ["query_id", "chunks", "total_tokens"],
+      "properties": {
+        "query_id": { "type": "string" },
+        "chunks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["text", "source", "score", "metadata"],
+            "properties": {
+              "text": { "type": "string" },
+              "source": { "type": "string" },
+              "score": { "type": "number" },
+              "metadata": { "type": "object" }
+            }
+          }
+        },
+        "total_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ExtractedAction": {
+      "type": "object",
+      "required": ["record_id", "category", "structured_fields", "draft_text", "needs_human"],
+      "properties": {
+        "record_id": { "type": "string" },
+        "category": { "type": "string" },
+        "structured_fields": { "type": "object" },
+        "draft_text": { "type": ["string", "null"] },
+        "needs_human": { "type": "boolean" }
+      }
+    }
+  }
+}
