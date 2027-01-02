@@ -150,6 +150,45 @@ impl AppSettings {
     }
 }
 
+fn parse_env_usize<F>(lookup: &F, field: &'static str) -> Result<Option<usize>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(field) else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|_| ConfigError::InvalidEnvValue { field })
+}
+
+fn parse_env_u32<F>(lookup: &F, field: &'static str) -> Result<Option<u32>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(field) else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| ConfigError::InvalidEnvValue { field })
+}
+
+fn parse_env_u64<F>(lookup: &F, field: &'static str) -> Result<Option<u64>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(field) else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| ConfigError::InvalidEnvValue { field })
+}
+
 fn is_valid_http_url(raw: &str) -> bool {
     let has_scheme = raw.starts_with("http://") || raw.starts_with("https://");
     let has_host = raw
@@ -196,9 +235,49 @@ pub enum ConfigError {
         min_field: &'static str,
         max_field: &'static str,
     },
+
+    #[error("invalid value for {field}: expected a valid integer")]
+    InvalidEnvValue { field: &'static str },
 }
 
 impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut config = Self::default();
+        if let Some(v) = parse_env_usize(&lookup, "CONCURRENCY")? {
+            config.concurrency = v;
+        }
+        if let Some(v) = parse_env_u32(&lookup, "REQUESTS_PER_SECOND")? {
+            config.requests_per_second = v;
+        }
+        if let Some(v) = parse_env_u32(&lookup, "BURST")? {
+            config.burst = v;
+        }
+        if let Some(v) = parse_env_u32(&lookup, "MAX_RETRIES")? {
+            config.max_retries = v;
+        }
+        if let Some(v) = parse_env_u64(&lookup, "REQUEST_TIMEOUT_MS")? {
+            config.request_timeout_ms = v;
+        }
+        if let Some(v) = parse_env_u64(&lookup, "BACKOFF_BASE_MS")? {
+            config.backoff_base_ms = v;
+        }
+        if let Some(v) = parse_env_u64(&lookup, "BACKOFF_MAX_MS")? {
+            config.backoff_max_ms = v;
+        }
+        if let Some(v) = parse_env_usize(&lookup, "MAX_RECORDS_PER_RUN")? {
+            config.max_records_per_run = v;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.concurrency == 0 {
             return Err(ConfigError::MustBePositive {
@@ -499,6 +578,63 @@ mod tests {
             Err(SettingsError::InvalidAlertWebhookFormat {
                 value: "xml".to_string(),
             })
+        );
+    }
+
+    #[test]
+    fn config_from_lookup_overrides_and_validates() {
+        let defaults = Config::from_lookup(|_| None);
+        assert_eq!(defaults, Ok(Config::default()));
+
+        let overridden = Config::from_lookup(|key| match key {
+            "CONCURRENCY" => Some("2".to_string()),
+            "REQUESTS_PER_SECOND" => Some("10".to_string()),
+            "BURST" => Some("3".to_string()),
+            "MAX_RETRIES" => Some("0".to_string()),
+            "REQUEST_TIMEOUT_MS" => Some("5000".to_string()),
+            "BACKOFF_BASE_MS" => Some("50".to_string()),
+            "BACKOFF_MAX_MS" => Some("500".to_string()),
+            "MAX_RECORDS_PER_RUN" => Some("25".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            overridden,
+            Ok(Config {
+                concurrency: 2,
+                requests_per_second: 10,
+                burst: 3,
+                max_retries: 0,
+                request_timeout_ms: 5000,
+                backoff_base_ms: 50,
+                backoff_max_ms: 500,
+                max_records_per_run: 25,
+            })
+        );
+
+        let bad_parse = Config::from_lookup(|key| {
+            if key == "CONCURRENCY" {
+                Some("abc".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            bad_parse,
+            Err(ConfigError::InvalidEnvValue {
+                field: "CONCURRENCY",
+            })
+        );
+
+        let bad_zero = Config::from_lookup(|key| {
+            if key == "BURST" {
+                Some("0".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            bad_zero,
+            Err(ConfigError::MustBePositive { field: "burst" })
         );
     }
 

@@ -31,11 +31,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    let config = Config::default();
-    if let Err(err) = config.validate() {
-        error!(error = %err, "invalid configuration");
-        return ExitCode::FAILURE;
-    }
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            error!(error = %err, "invalid configuration");
+            return ExitCode::FAILURE;
+        }
+    };
     info!(
         ?config,
         bind_addr = %settings.bind_addr,

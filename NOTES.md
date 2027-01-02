@@ -61,3 +61,15 @@
 - **Bounded HTTP shutdown**: `axum::serve(...).with_graceful_shutdown(...)` stops accepting new connections immediately, and `api::finish_server_shutdown` aborts the server task after `5s` so slow or idle HTTP clients cannot block exit forever.
 - **Bounded alert flush**: `flush_failure_summary()` runs after all in-flight worker tasks complete, all sender clones are dropped, and `AlertWorker::finish_with_timeout(5s)` aborts the webhook task if a dead webhook stalls exit.
 - **Double Ctrl+C (Windows)**: First `tokio::signal::ctrl_c()` cancels the token for graceful shutdown (exit `0`). Second `ctrl_c()` logs an error and calls `std::process::exit(130)` immediately; any `processing` jobs are handled by `recover_interrupted` on next startup.
+
+## Stage 6 (Failure Tests, Review, and Documentation)
+
+- **Added numeric env-var overrides**: Code review against the `MODULE2_PLAN.md` settings table noticed the 8 numeric settings (`CONCURRENCY`, `REQUESTS_PER_SECOND`, `BURST`, `MAX_RETRIES`, `MAX_RECORDS_PER_RUN`, `REQUEST_TIMEOUT_MS`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS`) were not yet loaded from environment variables. Added `Config::from_env()` / `Config::from_lookup()` and wired it in `main.rs`.
+- **Stage 6 tests added** (`tests/failure_scenarios.rs`): burst of `429`s recovery, mixed batch with webhook down confirming counts add up, and a real OS child-process crash/kill + restart test verifying already-done jobs are never redone and no job is lost.
+- **Known gaps / unverified items**:
+  - `stage 0` items 2–6 (moving into `lead-intelligence-pipeline` on `feature/module2-worker-queue` and pushing) are intentionally postponed/excluded.
+  - Real Module 5 source code and `contracts/contracts.json` were unavailable; both contracts are unconfirmed (`"MANUAL_REVIEW"` is not yet mapped to `UNKNOWN`, and `/telemetry` field types are assumed).
+  - Real Slack webhooks were never tested; webhook delivery was tested only against fake local `axum` servers.
+  - `POST /jobs` rejects unknown fields inside `incoming` and `candidate` as well as top level; `schema_version` and `content_hash` are required strings without extra format checks.
+  - `GET /jobs/{job_id}` returns `404` for invalid/non-64-hex IDs as well as unknown IDs.
+  - Ctrl+C terminal signal handling was verified via `CancellationToken` tests and double-Ctrl+C code review, not interactively in a real Windows console inside automation.
