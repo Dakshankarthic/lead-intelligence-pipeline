@@ -62,10 +62,11 @@ pub struct StatusCounts {
     pub failed: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub requeued: u64,
     pub failed: u64,
+    pub failed_job_ids: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -144,6 +145,58 @@ impl JobStore {
             "#,
         )
         .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = maybe_row else {
+            return Ok(None);
+        };
+
+        let id: String = row.try_get("id")?;
+        let raw_payload: String = row.try_get("payload")?;
+        let attempts_i64: i64 = row.try_get("attempts")?;
+
+        let payload = serde_json::from_str(&raw_payload)?;
+        let attempts = u32::try_from(attempts_i64).map_err(|_| StoreError::CorruptData {
+            field: "attempts",
+            value: attempts_i64.to_string(),
+        })?;
+
+        Ok(Some(ClaimedJob {
+            job: Job { id, payload },
+            attempts,
+        }))
+    }
+
+    pub async fn claim_next_from(
+        &self,
+        now: i64,
+        allowed_ids: &[String],
+    ) -> Result<Option<ClaimedJob>, StoreError> {
+        if allowed_ids.is_empty() {
+            return Ok(None);
+        }
+        let ids_json = serde_json::to_string(allowed_ids)?;
+        let maybe_row = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = 'processing',
+                attempts = attempts + 1,
+                updated_at = ?1
+            WHERE id = (
+                SELECT id
+                FROM jobs
+                WHERE status = 'pending'
+                  AND next_attempt_at <= ?1
+                  AND id IN (SELECT value FROM json_each(?2))
+                ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+                LIMIT 1
+            )
+            RETURNING id, payload, attempts
+            "#,
+        )
+        .bind(now)
+        .bind(&ids_json)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -267,7 +320,7 @@ impl JobStore {
         .await?
         .rows_affected();
 
-        let failed = sqlx::query(
+        let failed_rows = sqlx::query(
             r#"
             UPDATE jobs
             SET status = 'failed',
@@ -275,18 +328,28 @@ impl JobStore {
                 updated_at = ?2
             WHERE status = 'processing'
               AND attempts >= ?3
+            RETURNING id
             "#,
         )
         .bind(exhausted_reason)
         .bind(now)
         .bind(max_attempts)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut failed_job_ids = Vec::with_capacity(failed_rows.len());
+        for row in failed_rows {
+            failed_job_ids.push(row.try_get::<String, _>("id")?);
+        }
+        let failed = u64::try_from(failed_job_ids.len()).unwrap_or(u64::MAX);
 
         tx.commit().await?;
 
-        Ok(RecoveryReport { requeued, failed })
+        Ok(RecoveryReport {
+            requeued,
+            failed,
+            failed_job_ids,
+        })
     }
 
     pub async fn next_pending_at(&self) -> Result<Option<i64>, StoreError> {
@@ -295,6 +358,37 @@ impl JobStore {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(next_at)
+    }
+
+    pub async fn next_pending_at_from(
+        &self,
+        allowed_ids: &[String],
+    ) -> Result<Option<i64>, StoreError> {
+        if allowed_ids.is_empty() {
+            return Ok(None);
+        }
+        let ids_json = serde_json::to_string(allowed_ids)?;
+        let next_at: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(next_attempt_at) FROM jobs WHERE status = 'pending' AND id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(&ids_json)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(next_at)
+    }
+
+    pub async fn has_pending_not_in(&self, excluded_ids: &[String]) -> Result<bool, StoreError> {
+        if excluded_ids.is_empty() {
+            return Ok(self.next_pending_at().await?.is_some());
+        }
+        let ids_json = serde_json::to_string(excluded_ids)?;
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE status = 'pending' AND id NOT IN (SELECT value FROM json_each(?1)))",
+        )
+        .bind(&ids_json)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists != 0)
     }
 
     pub async fn get_job(&self, id: &str) -> Result<Option<StoredJob>, StoreError> {
@@ -640,6 +734,7 @@ mod tests {
             RecoveryReport {
                 requeued: 1,
                 failed: 0,
+                failed_job_ids: Vec::new(),
             }
         );
         assert_eq!(
@@ -680,6 +775,7 @@ mod tests {
                 RecoveryReport {
                     requeued: 1,
                     failed: 0,
+                    failed_job_ids: Vec::new(),
                 }
             );
             let second = store
@@ -696,6 +792,7 @@ mod tests {
             RecoveryReport {
                 requeued: 0,
                 failed: 1,
+                failed_job_ids: vec!["j1".to_string()],
             }
         );
         assert_eq!(
@@ -722,6 +819,7 @@ mod tests {
             RecoveryReport {
                 requeued: 0,
                 failed: 1,
+                failed_job_ids: vec!["j2".to_string()],
             }
         );
         assert_eq!(

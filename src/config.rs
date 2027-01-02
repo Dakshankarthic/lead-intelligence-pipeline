@@ -6,11 +6,18 @@ use thiserror::Error;
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 pub const DEFAULT_DB_PATH: &str = "jobs.db";
 pub const DEFAULT_HANDLER: &str = "http";
+pub const DEFAULT_ALERT_WEBHOOK_FORMAT: &str = "slack";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandlerKind {
     Mock,
     Http,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookFormat {
+    Slack,
+    Json,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -19,6 +26,8 @@ pub struct AppSettings {
     pub db_path: String,
     pub handler: HandlerKind,
     pub llm_service_url: Option<String>,
+    pub alert_webhook_url: Option<String>,
+    pub alert_webhook_format: WebhookFormat,
 }
 
 impl fmt::Debug for AppSettings {
@@ -31,6 +40,11 @@ impl fmt::Debug for AppSettings {
                 "llm_service_url",
                 &self.llm_service_url.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "alert_webhook_url",
+                &self.alert_webhook_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("alert_webhook_format", &self.alert_webhook_format)
             .finish()
     }
 }
@@ -51,6 +65,12 @@ pub enum SettingsError {
 
     #[error("LLM_SERVICE_URL must be a valid http:// or https:// URL")]
     InvalidLlmServiceUrl,
+
+    #[error("ALERT_WEBHOOK_URL must be a valid http:// or https:// URL")]
+    InvalidAlertWebhookUrl,
+
+    #[error("ALERT_WEBHOOK_FORMAT='{value}' is invalid; expected 'slack' or 'json'")]
+    InvalidAlertWebhookFormat { value: String },
 }
 
 impl AppSettings {
@@ -95,11 +115,37 @@ impl AppSettings {
             }
         };
 
+        let alert_webhook_url = match lookup("ALERT_WEBHOOK_URL") {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else if !is_valid_http_url(&trimmed) {
+                    return Err(SettingsError::InvalidAlertWebhookUrl);
+                } else {
+                    Some(trimmed)
+                }
+            }
+            None => None,
+        };
+
+        let format_raw = lookup("ALERT_WEBHOOK_FORMAT")
+            .unwrap_or_else(|| DEFAULT_ALERT_WEBHOOK_FORMAT.to_string());
+        let alert_webhook_format = match format_raw.as_str() {
+            "slack" => WebhookFormat::Slack,
+            "json" => WebhookFormat::Json,
+            _ => {
+                return Err(SettingsError::InvalidAlertWebhookFormat { value: format_raw });
+            }
+        };
+
         Ok(Self {
             bind_addr,
             db_path,
             handler,
             llm_service_url,
+            alert_webhook_url,
+            alert_webhook_format,
         })
     }
 }
@@ -372,6 +418,8 @@ mod tests {
                 db_path: "jobs.db".to_string(),
                 handler: HandlerKind::Http,
                 llm_service_url: Some("http://127.0.0.1:9000/match".to_string()),
+                alert_webhook_url: None,
+                alert_webhook_format: WebhookFormat::Slack,
             })
         );
         assert!(!format!("{valid:?}").contains("127.0.0.1:9000"));
@@ -407,6 +455,8 @@ mod tests {
                 db_path: "jobs.db".to_string(),
                 handler: HandlerKind::Mock,
                 llm_service_url: None,
+                alert_webhook_url: None,
+                alert_webhook_format: WebhookFormat::Slack,
             })
         );
 
@@ -414,6 +464,8 @@ mod tests {
             "HANDLER" => Some("mock".to_string()),
             "BIND_ADDR" => Some("127.0.0.1:9090".to_string()),
             "DB_PATH" => Some("custom.db".to_string()),
+            "ALERT_WEBHOOK_URL" => Some("https://hooks.example.test/secret-hook".to_string()),
+            "ALERT_WEBHOOK_FORMAT" => Some("json".to_string()),
             _ => None,
         });
         assert_eq!(
@@ -423,6 +475,29 @@ mod tests {
                 db_path: "custom.db".to_string(),
                 handler: HandlerKind::Mock,
                 llm_service_url: None,
+                alert_webhook_url: Some("https://hooks.example.test/secret-hook".to_string()),
+                alert_webhook_format: WebhookFormat::Json,
+            })
+        );
+        assert!(!format!("{overridden:?}").contains("secret-hook"));
+
+        let bad_webhook = AppSettings::from_lookup(|key| match key {
+            "HANDLER" => Some("mock".to_string()),
+            "ALERT_WEBHOOK_URL" => Some("ftp://hooks.example.test/secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(bad_webhook, Err(SettingsError::InvalidAlertWebhookUrl));
+        assert!(!format!("{bad_webhook:?}").contains("hooks.example.test"));
+
+        let bad_format = AppSettings::from_lookup(|key| match key {
+            "HANDLER" => Some("mock".to_string()),
+            "ALERT_WEBHOOK_FORMAT" => Some("xml".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            bad_format,
+            Err(SettingsError::InvalidAlertWebhookFormat {
+                value: "xml".to_string(),
             })
         );
     }

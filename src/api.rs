@@ -10,8 +10,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
+use crate::alerts::AlertService;
 use crate::job::{Decision, Job, JobStatus};
 use crate::store::JobStore;
 
@@ -23,6 +24,7 @@ const JOB_ID_HEX_LEN: usize = 64;
 pub struct ApiState {
     pub store: JobStore,
     pub wake: Arc<Notify>,
+    pub alerts: AlertService,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,8 +123,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-pub fn router(store: JobStore, wake: Arc<Notify>) -> Router {
-    let state = ApiState { store, wake };
+pub fn router(store: JobStore, wake: Arc<Notify>, alerts: AlertService) -> Router {
+    let state = ApiState {
+        store,
+        wake,
+        alerts,
+    };
     Router::new()
         .route("/jobs", post(submit_job))
         .route("/jobs/{job_id}", get(get_job))
@@ -244,16 +250,16 @@ async fn get_job(
     ))
 }
 
-async fn post_telemetry(body: Bytes) -> Result<(StatusCode, Json<TelemetryResponse>), ApiError> {
+async fn post_telemetry(
+    State(state): State<ApiState>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<TelemetryResponse>), ApiError> {
     let req: TelemetryRequest = parse_json_body(&body)?;
 
     if !req.drift_alerts.is_empty() {
-        warn!(
-            run_id = %req.run_id,
-            source = %req.source,
-            drift_alert_count = req.drift_alerts.len(),
-            "telemetry drift alerts received"
-        );
+        state
+            .alerts
+            .record_drift(&req.run_id, &req.source, req.drift_alerts.len());
     }
 
     info!(run_id = %req.run_id, source = %req.source, "telemetry accepted");
@@ -360,7 +366,11 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let store = JobStore::open(dir.path().join("jobs.db")).await?;
-        let app = router(store.clone(), Arc::new(Notify::new()));
+        let app = router(
+            store.clone(),
+            Arc::new(Notify::new()),
+            AlertService::log_only(),
+        );
         Ok((dir, store, app))
     }
 
@@ -683,7 +693,44 @@ mod tests {
 
     #[tokio::test]
     async fn post_telemetry_accepts_valid_and_rejects_raw_records() -> TestResult {
-        let (_dir, store, app) = setup_app().await?;
+        use std::sync::Mutex;
+
+        use tokio::net::TcpListener;
+
+        use crate::alerts::WebhookConfig;
+        use crate::config::WebhookFormat;
+
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec_clone = Arc::clone(&received);
+        let hook_app = Router::new().route(
+            "/hook",
+            post(move |body: Bytes| {
+                let rec = Arc::clone(&rec_clone);
+                async move {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                        rec.lock().unwrap_or_else(|p| p.into_inner()).push(v);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hook_addr = listener.local_addr()?;
+        let hook_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, hook_app).await;
+        });
+
+        let (alerts, alert_worker) = AlertService::with_webhook(WebhookConfig {
+            url: format!("http://{hook_addr}/hook"),
+            format: WebhookFormat::Json,
+            queue_capacity: 8,
+            timeout: std::time::Duration::from_secs(2),
+            retry_delay: std::time::Duration::from_millis(5),
+        })?;
+        let app = router(store.clone(), Arc::new(Notify::new()), alerts.clone());
 
         let valid = json!({
             "run_id": "run_001",
@@ -693,7 +740,7 @@ mod tests {
             "skipped_duplicates": 8,
             "malformed": 2,
             "null_rate": { "address": 0.05 },
-            "drift_alerts": [{ "field": "address", "delta": 0.12 }],
+            "drift_alerts": [{ "field": "address", "delta": 0.12, "secret": "do-not-leak" }],
             "duration_ms": 420
         });
         let (status, _) = send_json(&app, Method::POST, "/telemetry", valid.to_string()).await?;
@@ -716,7 +763,24 @@ mod tests {
         assert_eq!(bad_status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!bad_text.contains("private-pii@example.com"));
 
+        drop(app);
+        drop(alerts);
+        alert_worker.finish().await;
+        hook_server.abort();
         store.close().await;
+
+        let captured = received.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0],
+            json!({
+                "event": "drift_detected",
+                "run_id": "run_001",
+                "source": "csv",
+                "alert_count": 1
+            })
+        );
+        assert!(!captured[0].to_string().contains("do-not-leak"));
         Ok(())
     }
 }

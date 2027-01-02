@@ -41,3 +41,14 @@
 - **Connection error codes**: Transport failures map to retryable `JobError::Connection { code }` using static codes derived from `std::io::ErrorKind` (`connection_refused`, `connection_reset`, `connection_aborted`, `not_connected`, `unexpected_eof`, `addr_not_available`, `broken_pipe`, `io_error`, `connect_error`, `body_read_error`, `request_error`), while timeouts map to `timeout`.
 - **`Retry-After` parsing**: Supports both integer delay-seconds and HTTP-date values (via `httpdate`).
 - **Fake server testing**: Verified strictly against a local `axum` fake server on `127.0.0.1:0` with no real API calls.
+
+## Stage 4 (Limits and Alerts)
+
+- **Startup recovery failures**: `recover_interrupted` returns `failed_job_ids` via `RETURNING id`. Each is passed to `AlertService::record_job_failed(id, "interrupted_max_attempts")`, so it is logged, counted toward the 5-message cap and failure rate, and alerted.
+- **Record limit semantics**: `WorkerPool` tracks `started_ids: HashSet<String>` in memory per process run. Once `started_ids.len() >= max_records_per_run`, it uses `claim_next_from` / `next_pending_at_from` (SQLite `json_each`) so retries of started jobs still run and unstarted jobs remain `pending` untouched (never stranded). The `record_limit_reached` alert fires once per run when an unstarted `pending` job exists while at the limit.
+- **Failure rate**: `failed_count / (done_count + failed_count)` in the current process run, checked both on failure and on completion (so 19 failures followed by 1 success still catches 19/20 > 20%). Integer check `failed_count * 5 > total` ensures strictly greater than 20%.
+- **5-message cap & summary**: Individual `job_failed` webhook messages are sent for the first 5 failures; all failures are still logged. When the queue goes idle (no running tasks and no eligible pending work for this run), `job_failure_summary` is sent only if `failed_count > 5` and greater than the last summarized total.
+- **Non-blocking alert queue**: Alerts are logged first, then queued with `mpsc::Sender::try_send` (default capacity `64`). If the queue is full or closed, a warning is logged that the webhook message was dropped; workers never block.
+- **Webhook delivery**: Runs in its own task with `Policy::none()` (no redirects), `.no_proxy()`, `5s` timeout, and `3` tries. Failures are logged without the URL, response body, or raw `reqwest::Error`. If `ALERT_WEBHOOK_URL` is unset, startup logs a warning and continues in log-only mode.
+- **Settings scope**: Added `ALERT_WEBHOOK_URL` (optional, redacted in `Debug`) and `ALERT_WEBHOOK_FORMAT` (default `slack`; accepts `slack` or `json`) to `AppSettings`. Numeric env overrides (`MAX_RECORDS_PER_RUN`, etc.) remain in `Config` defaults for now.
+- **Privacy**: Alerts contain only `job_id`, `error_code`, and counts (or `run_id`, `source`, and `alert_count` for drift; `error_code` only for `worker_stopped`).

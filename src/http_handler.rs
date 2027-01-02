@@ -557,7 +557,11 @@ mod tests {
             max_records_per_run: 100,
         };
         let pool = Arc::new(WorkerPool::new(store.clone(), handler, config)?);
-        let app = api::router(store.clone(), pool.wake_handle());
+        let app = api::router(
+            store.clone(),
+            pool.wake_handle(),
+            crate::alerts::AlertService::log_only(),
+        );
 
         let worker_pool = Arc::clone(&pool);
         let worker_task = tokio::spawn(async move { worker_pool.run_service().await });
