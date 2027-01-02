@@ -15,3 +15,15 @@
 - **At-least-once repeat caveat**: If the process crashes after a handler call succeeds but before `mark_done` commits to SQLite, `recover_interrupted` will re-queue the job and the call can repeat.
 - **Service mode wakeup**: `WorkerPool::wake_handle()` returns an `Arc<Notify>` so future HTTP enqueue paths can wake `run_service()` immediately; a calm fallback poll interval (`1s`) handles out-of-band DB inserts without busy looping.
 - **Local build environment**: `cargo` (`C:\Users\visha\.cargo\bin`) and Visual Studio 2019 Build Tools (`vcvars64.bat`) are activated temporarily per command; no certificate, Cargo config, or system settings were modified.
+
+## Stage 2 (HTTP API)
+
+- **`contracts.json` unavailable**: `/telemetry` assumes `run_id` and `source` are strings; `pulled`, `inserted`, `skipped_duplicates`, `malformed`, and `duration_ms` are unsigned integers (`u64`); `null_rate` is any JSON value; `drift_alerts` is an array (`Vec<Value>`). Unknown fields (including raw records) are rejected with `422`.
+- **`POST /jobs` validation**: Rejects unknown fields at both top level and inside `incoming`/`candidate`. `job_id` must be 64 ASCII hex characters (uppercase or lowercase); `fuzzy_score` must be finite and within `0.60..=0.90` inclusive. `schema_version` and `content_hash` are required strings (not further restricted here).
+- **Error body privacy**: Handlers deserialize raw `Bytes` with `serde_json::from_slice` and return static short error codes (`invalid_json`, `invalid_payload`, `invalid_job_id`, `invalid_fuzzy_score`, `job_not_found`, `store_error`), never echoing request bodies or serde messages.
+- **`GET /jobs/{job_id}` fields**: Returns exactly the 8 contract fields. `record_id` and `business_id` are read from the stored job payload JSON (falling back to `""` only for legacy pre-Stage-2 rows). `error` is returned only when `status` is `failed`; `decision`, `match_confidence`, and `reason_codes` are populated only when `status` is `done`.
+- **Telemetry drift alerts**: Non-empty `drift_alerts` logs only a warning with `run_id`, `source`, and `drift_alert_count`. Webhook delivery is deferred to Stage 4.
+- **`HANDLER` default & startup**: Per the settings table, `HANDLER` defaults to `http`. Until Stage 3 adds the HTTP handler, starting without `HANDLER=mock` stops at startup with a clear error message and nonzero exit code.
+- **Worker supervision**: `main.rs` runs the worker pool in service mode beside `axum::serve`. If the worker exits (with an error, panic, or unexpectedly), the API server stops immediately and the process exits nonzero.
+- **`BIND_ADDR` and `DB_PATH`**: Default to `127.0.0.1:8080` and `jobs.db`, overridable by environment variables.
+- **HTTP tests**: Use `tower::ServiceExt::oneshot` against temporary SQLite files (no real API calls or open network ports).

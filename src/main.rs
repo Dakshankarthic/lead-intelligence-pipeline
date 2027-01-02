@@ -1,15 +1,14 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use serde_json::json;
+use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
-use worker::config::Config;
+use worker::api;
+use worker::config::{AppSettings, Config};
 use worker::handler::MockHandler;
-use worker::job::Job;
 use worker::store::JobStore;
 use worker::worker::WorkerPool;
-
-const DEFAULT_DB_PATH: &str = "jobs.db";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -18,16 +17,24 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let settings = match AppSettings::from_env() {
+        Ok(settings) => settings,
+        Err(err) => {
+            error!(error = %err, "invalid startup settings");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let config = Config::default();
     if let Err(err) = config.validate() {
         error!(error = %err, "invalid configuration");
         return ExitCode::FAILURE;
     }
-    info!(?config, "configuration validated");
+    info!(?config, bind_addr = %settings.bind_addr, db_path = %settings.db_path, "configuration validated");
 
     warn!("mock handler enabled; returning UNKNOWN");
 
-    let store = match JobStore::open(DEFAULT_DB_PATH).await {
+    let store = match JobStore::open(&settings.db_path).await {
         Ok(store) => store,
         Err(err) => {
             error!(error = %err, "failed to open job store");
@@ -35,33 +42,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    let sample_jobs = [
-        Job {
-            id: "sample-job-1".to_string(),
-            payload: json!({ "kind": "demo" }),
-        },
-        Job {
-            id: "sample-job-2".to_string(),
-            payload: json!({ "kind": "demo" }),
-        },
-    ];
-
-    for job in &sample_jobs {
-        match store.enqueue(job).await {
-            Ok(inserted) => {
-                let status = if inserted { "pending" } else { "existing" };
-                info!(job_id = %job.id, status);
-            }
-            Err(err) => {
-                error!(job_id = %job.id, error = %err, "failed to enqueue sample job");
-                store.close().await;
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-
     let pool = match WorkerPool::new(store.clone(), MockHandler::succeeding(), config) {
-        Ok(pool) => pool,
+        Ok(pool) => Arc::new(pool),
         Err(err) => {
             error!(error = %err, "failed to create worker pool");
             store.close().await;
@@ -69,26 +51,39 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = pool.run_drain().await {
-        error!(error = %err, "worker pool failed");
-        store.close().await;
-        return ExitCode::FAILURE;
-    }
-
-    match store.counts().await {
-        Ok(counts) => {
-            info!(
-                pending = counts.pending,
-                processing = counts.processing,
-                done = counts.done,
-                failed = counts.failed,
-                "worker drain finished"
-            );
+    let listener = match TcpListener::bind(settings.bind_addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!(bind_addr = %settings.bind_addr, error = %err, "failed to bind http listener");
             store.close().await;
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let router = api::router(store.clone(), pool.wake_handle());
+    info!(bind_addr = %settings.bind_addr, "http server listening");
+
+    let worker_pool = Arc::clone(&pool);
+    let mut worker_task = tokio::spawn(async move { worker_pool.run_service().await });
+    let server_future = axum::serve(listener, router);
+
+    tokio::select! {
+        serve_res = server_future => {
+            worker_task.abort();
+            let _ = worker_task.await;
+            store.close().await;
+            if let Err(err) = serve_res {
+                error!(error = %err, "http server failed");
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
-        Err(err) => {
-            error!(error = %err, "failed to fetch job counts");
+        worker_res = &mut worker_task => {
+            match worker_res {
+                Ok(Ok(())) => error!("worker stopped unexpectedly"),
+                Ok(Err(err)) => error!(error = %err, "worker stopped with error"),
+                Err(_) => error!("worker task terminated unexpectedly"),
+            }
             store.close().await;
             ExitCode::FAILURE
         }

@@ -1,4 +1,69 @@
+use std::net::SocketAddr;
+
 use thiserror::Error;
+
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+pub const DEFAULT_DB_PATH: &str = "jobs.db";
+pub const DEFAULT_HANDLER: &str = "http";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerKind {
+    Mock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSettings {
+    pub bind_addr: SocketAddr,
+    pub db_path: String,
+    pub handler: HandlerKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SettingsError {
+    #[error("invalid BIND_ADDR '{value}': expected host:port socket address")]
+    InvalidBindAddr { value: String },
+
+    #[error("DB_PATH must not be empty")]
+    EmptyDbPath,
+
+    #[error("HANDLER='{value}' is not supported yet; only HANDLER=mock works until Stage 3")]
+    UnsupportedHandler { value: String },
+}
+
+impl AppSettings {
+    pub fn from_env() -> Result<Self, SettingsError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, SettingsError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let bind_raw = lookup("BIND_ADDR").unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
+        let bind_addr = bind_raw
+            .parse::<SocketAddr>()
+            .map_err(|_| SettingsError::InvalidBindAddr { value: bind_raw })?;
+
+        let db_path = lookup("DB_PATH").unwrap_or_else(|| DEFAULT_DB_PATH.to_string());
+        if db_path.trim().is_empty() {
+            return Err(SettingsError::EmptyDbPath);
+        }
+
+        let handler_raw = lookup("HANDLER").unwrap_or_else(|| DEFAULT_HANDLER.to_string());
+        let handler = match handler_raw.as_str() {
+            "mock" => HandlerKind::Mock,
+            _ => {
+                return Err(SettingsError::UnsupportedHandler { value: handler_raw });
+            }
+        };
+
+        Ok(Self {
+            bind_addr,
+            db_path,
+            handler,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -231,5 +296,86 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn app_settings_requires_handler_mock_until_stage_3() {
+        let err = AppSettings::from_lookup(|_| None);
+        assert_eq!(
+            err,
+            Err(SettingsError::UnsupportedHandler {
+                value: "http".to_string(),
+            })
+        );
+
+        let unknown = AppSettings::from_lookup(|key| {
+            if key == "HANDLER" {
+                Some("other".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            unknown,
+            Err(SettingsError::UnsupportedHandler {
+                value: "other".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn app_settings_reads_defaults_and_overrides() {
+        let defaults = AppSettings::from_lookup(|key| {
+            if key == "HANDLER" {
+                Some("mock".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            defaults,
+            Ok(AppSettings {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+                db_path: "jobs.db".to_string(),
+                handler: HandlerKind::Mock,
+            })
+        );
+
+        let overridden = AppSettings::from_lookup(|key| match key {
+            "HANDLER" => Some("mock".to_string()),
+            "BIND_ADDR" => Some("127.0.0.1:9090".to_string()),
+            "DB_PATH" => Some("custom.db".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            overridden,
+            Ok(AppSettings {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 9090)),
+                db_path: "custom.db".to_string(),
+                handler: HandlerKind::Mock,
+            })
+        );
+    }
+
+    #[test]
+    fn app_settings_rejects_invalid_bind_addr_and_empty_db_path() {
+        let bad_addr = AppSettings::from_lookup(|key| match key {
+            "HANDLER" => Some("mock".to_string()),
+            "BIND_ADDR" => Some("not-a-socket".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            bad_addr,
+            Err(SettingsError::InvalidBindAddr {
+                value: "not-a-socket".to_string(),
+            })
+        );
+
+        let empty_db = AppSettings::from_lookup(|key| match key {
+            "HANDLER" => Some("mock".to_string()),
+            "DB_PATH" => Some("   ".to_string()),
+            _ => None,
+        });
+        assert_eq!(empty_db, Err(SettingsError::EmptyDbPath));
     }
 }

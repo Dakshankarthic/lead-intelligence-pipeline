@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -45,6 +46,7 @@ pub struct ClaimedJob {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredJob {
     pub id: String,
+    pub payload: Value,
     pub status: JobStatus,
     pub attempts: u32,
     pub result: Option<JobResult>,
@@ -298,7 +300,7 @@ impl JobStore {
     pub async fn get_job(&self, id: &str) -> Result<Option<StoredJob>, StoreError> {
         let maybe_row = sqlx::query(
             r#"
-            SELECT id, status, attempts, result, last_error, next_attempt_at
+            SELECT id, payload, status, attempts, result, last_error, next_attempt_at
             FROM jobs
             WHERE id = ?1
             "#,
@@ -312,12 +314,14 @@ impl JobStore {
         };
 
         let id: String = row.try_get("id")?;
+        let payload_raw: String = row.try_get("payload")?;
         let status_raw: String = row.try_get("status")?;
         let attempts_i64: i64 = row.try_get("attempts")?;
         let result_raw: Option<String> = row.try_get("result")?;
         let last_error: Option<String> = row.try_get("last_error")?;
         let next_attempt_at: i64 = row.try_get("next_attempt_at")?;
 
+        let payload = serde_json::from_str(&payload_raw)?;
         let status = parse_status(&status_raw)?;
         let attempts = u32::try_from(attempts_i64).map_err(|_| StoreError::CorruptData {
             field: "attempts",
@@ -330,6 +334,7 @@ impl JobStore {
 
         Ok(Some(StoredJob {
             id,
+            payload,
             status,
             attempts,
             result,
