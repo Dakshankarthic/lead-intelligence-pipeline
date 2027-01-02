@@ -1,0 +1,11 @@
+# Project rules
+- Stack: Rust, tokio, tracing, serde, serde_json, thiserror, sqlx with SQLite in WAL mode.
+- Start as a CLI worker. Put logic in a library, keep main.rs thin, and put job execution behind a trait (mock for now).
+- Job states: pending, processing, done, failed. Never drop a job silently. Failed jobs keep the error reason.
+- Retry only 429, 5xx and timeouts, with exponential backoff and jitter. Respect Retry-After. Always obey max_retries.
+- No unwrap, expect or panic outside tests.
+- Add dependencies with cargo add. Do not guess versions.
+- Tests must make no real API calls. No secrets in code.
+- Before finishing a code step, run: cargo fmt, cargo clippy --all-targets -- -D warnings, cargo test.
+- Do only the current step. Ask if anything is unclear.
+- Explain your changes in simple words.
