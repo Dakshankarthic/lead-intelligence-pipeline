@@ -118,8 +118,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/telemetry" -ContentTy
 
 ### Graceful Shutdown (Windows)
 
-- Press `Ctrl+C` once: stops accepting requests and claiming new jobs/retries, releases claimed-but-unsent jobs back to `pending` (restoring `attempts`), lets in-flight calls finish, flushes alerts (up to `5s`), bounds slow HTTP clients (`5s`), closes SQLite, and exits `0`.
-- Press `Ctrl+C` a second time: exits immediately with code `130`; any `processing` rows are recovered at the next startup.
+- Press `Ctrl+C` once: stops accepting requests and claiming new jobs/retries, releases claimed-but-unsent jobs back to `pending` (restoring `attempts`), lets in-flight calls finish, flushes alerts (up to `5s`), bounds slow HTTP clients (`5s`), closes SQLite, and exits `0`. *(Verified with real Win32 console `Ctrl+C`.)*
+- Press `Ctrl+C` a second time: exits immediately with code `130`; any `processing` rows are recovered at the next startup. *(Verified with real Win32 console double `Ctrl+C` during alert flush.)*
 
 ## HTTP API Summary
 

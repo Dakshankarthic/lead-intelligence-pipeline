@@ -70,5 +70,6 @@
   - Mapped `MANUAL_REVIEW` from Module 5 to `UNKNOWN`.
   - Restricted `schema_version` to `"1.0"` and `content_hash` to 64 ASCII hex characters on `POST /jobs`.
   - Module 5 (Akil) endpoint is still pending / not yet provided; configure via `LLM_SERVICE_URL`.
-  - Single real Windows console `Ctrl+C` was verified automatically (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent`): Worker 1 exited `0`, released the waiting job back to `pending`, Worker 2 recovered `0` stuck jobs, completed all 3 (`done: 3`), and exited `0` on `Ctrl+C`. Double `Ctrl+C` (`exit 130`) remains verified by code review only.
-  - Real Slack webhooks and real Module 5 remain unverified; `contracts/contracts.json` was not read during this standalone run.
+  - Single real Windows console `Ctrl+C` was verified automatically (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent`): Worker 1 exited `0`, released the waiting job back to `pending`, Worker 2 recovered `0` stuck jobs, completed all 3 (`done: 3`), and exited `0` on `Ctrl+C`.
+  - Double real Windows console `Ctrl+C` was verified automatically (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent` while flushing a drift alert to an unreachable local port): Worker stayed alive after the first `Ctrl+C`, logged `"second Ctrl+C received; exiting immediately"` on the second, and exited `130`.
+  - Real Slack webhook test was skipped (`ALERT_WEBHOOK_URL` was not set in the environment). Real Slack webhooks and real Module 5 remain unverified; `contracts/contracts.json` was not read during this standalone run.

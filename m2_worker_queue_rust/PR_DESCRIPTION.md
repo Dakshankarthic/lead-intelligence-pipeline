@@ -27,7 +27,7 @@ Adds Module 2 under `m2_worker_queue_rust/` as a standalone Rust crate (`worker`
 2. **Module 5 contract is unconfirmed**: Source code and endpoint URL were not yet provided.
 3. **Slack was never tested for real**: Webhook delivery (`slack` and `json`) was verified only against fake local `axum` servers.
 4. **`contracts.json` alignment**: `/telemetry` field types were implemented from assumptions documented in `NOTES.md` and should be confirmed against `contracts/contracts.json`.
-5. **Double Ctrl+C**: Single console `Ctrl+C` (exit `0`, unstarted job released, restart completes all 3 jobs) was verified automatically on Windows; double `Ctrl+C` immediate exit (`130`) was verified by code review only.
+5. **Double Ctrl+C**: Verified automatically on Windows (see Verification below).
 
 ## Verification
 
@@ -35,3 +35,5 @@ Adds Module 2 under `m2_worker_queue_rust/` as a standalone Rust crate (`worker`
 - `cargo clippy --all-targets -- -D warnings` — passed (`0` warnings, `0` errors)
 - `cargo test` — `87 passed; 0 failed; 0 ignored` (`84` unit + `3` integration, including real child-process crash/restart; no real external API or Slack calls)
 - Real Windows console `Ctrl+C` test (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent(0, 0)` against `HANDLER=mock`) — Worker 1 exited `0`, released waiting job `b` back to `pending`, kept `a` done; Worker 2 recovered `0` stuck jobs, completed `c` and `b` (`done: 3, failed: 0`), and exited `0` on `Ctrl+C`.
+- Real Windows console double `Ctrl+C` test (`HANDLER=mock`, temp DB, unreachable local `ALERT_WEBHOOK_URL` so flush paused after a `POST /telemetry` drift alert) — stayed alive after the 1st `Ctrl+C`, logged `"second Ctrl+C received; exiting immediately"` on the 2nd, and exited `130`.
+- Real Slack webhook test — skipped (`ALERT_WEBHOOK_URL` was not set in the environment).
