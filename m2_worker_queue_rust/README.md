@@ -4,9 +4,9 @@ A Rust service (`worker`) built with `tokio`, `axum`, `sqlx` (SQLite in WAL mode
 
 > **Important caveats**
 > - **At-least-once call semantics**: An outbound call to Module 5 can repeat if the process crashes or is killed after Module 5 succeeds but before `mark_done` commits to SQLite. Send/honor the `Idempotency-Key` header (`job_id`) on Module 5.
-> - **Module 5 contract is unconfirmed**: Module 5's source code was unavailable here. Request/response validation follows `MODULE2_PLAN.md` and must be confirmed against real Module 5 before production use.
-> - **Slack was never tested for real**: Webhook delivery (both `slack` and `json` formats) has only been verified against fake local HTTP servers.
-> - **`contracts.json` was unavailable**: `/telemetry` field types are documented assumptions (see [NOTES.md](NOTES.md)).
+> - **Module 5 contract mismatch (analyzed)**: `akilradheswar/m5-llm-orchestrator` was analyzed read-only (see [M5_INTEGRATION_ANALYSIS.md](M5_INTEGRATION_ANALYSIS.md)). It currently has **no HTTP server** and exposes an intent-classification schema (`intent`/`summary`/`category`), not the entity-resolution `MATCH`/`NO_MATCH`/`UNKNOWN` contract. A thin HTTP adapter contract for Akil is documented in [M5_INTEGRATION_ANALYSIS.md](M5_INTEGRATION_ANALYSIS.md).
+> - **Slack was never tested for real**: Webhook delivery (both `slack` and `json` formats) has only been verified against fake local HTTP servers (`ALERT_WEBHOOK_URL` was not set).
+> - **`contracts/contracts.json` & Module 1 verified**: `IncomingData` accepts `null` for `company_hint` and `address` per `RawRecord`, and `POST /telemetry` is tested against `m1_ingestion_rust::models::RunTelemetry` (see [NOTES.md](NOTES.md)).
 
 ## Architecture
 
@@ -123,7 +123,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/telemetry" -ContentTy
 
 ## HTTP API Summary
 
-- **`POST /jobs`** — requires the exact 8-field payload (unknown fields rejected with `422`), `job_id` of 64 ASCII hex chars (`422`), `schema_version` of `"1.0"` (`422`), `content_hash` of 64 ASCII hex chars (`422`), and `fuzzy_score` in `0.60..=0.90` inclusive (`422`). Returns `202` for new jobs and `200` (unchanged) for duplicate `job_id`. Response: `{"job_id": "...", "status": "..."}`.
+- **`POST /jobs`** — requires the exact 8-field payload (unknown fields rejected with `422`), `job_id` of 64 ASCII hex chars (`422`), `schema_version` of `"1.0"` (`422`), `content_hash` of 64 ASCII hex chars (`422`), `incoming.company_hint` and `incoming.address` present as string or `null` (matching `contracts/contracts.json` `RawRecord`), and `fuzzy_score` in `0.60..=0.90` inclusive (`422`). Returns `202` for new jobs and `200` (unchanged) for duplicate `job_id`. Response: `{"job_id": "...", "status": "..."}`.
 - **`GET /jobs/{job_id}`** — returns `404` if unknown, or exactly:
   ```json
   {

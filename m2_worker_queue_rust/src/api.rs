@@ -46,9 +46,18 @@ pub struct SubmitJobRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IncomingData {
-    pub company_hint: String,
-    pub address: String,
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub company_hint: Option<String>,
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub address: Option<String>,
     pub source: String,
+}
+
+fn required_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -866,6 +875,136 @@ mod tests {
             })
         );
         assert!(!captured[0].to_string().contains("do-not-leak"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_jobs_accepts_nullable_incoming_fields_per_raw_record_contract() -> TestResult {
+        let (_dir, store, app) = setup_app().await?;
+
+        let mut nullable = sample_job_body(VALID_ID_A, 0.78);
+        if let Some(incoming) = nullable.get_mut("incoming").and_then(Value::as_object_mut) {
+            incoming.insert("company_hint".to_string(), Value::Null);
+            incoming.insert("address".to_string(), Value::Null);
+            incoming.insert("source".to_string(), json!("public_permits"));
+        }
+        let (status, text) = send_json(&app, Method::POST, "/jobs", nullable.to_string()).await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            serde_json::from_str::<Value>(&text)?,
+            json!({ "job_id": VALID_ID_A, "status": "pending" })
+        );
+
+        let mut missing_hint = sample_job_body(VALID_ID_B, 0.78);
+        if let Some(incoming) = missing_hint
+            .get_mut("incoming")
+            .and_then(Value::as_object_mut)
+        {
+            incoming.remove("company_hint");
+        }
+        let (missing_status, missing_text) =
+            send_json(&app, Method::POST, "/jobs", missing_hint.to_string()).await?;
+        assert_eq!(missing_status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            serde_json::from_str::<Value>(&missing_text)?,
+            json!({ "error": "invalid_payload" })
+        );
+
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_telemetry_accepts_exact_m1_run_telemetry_shape() -> TestResult {
+        use std::sync::Mutex;
+
+        use tokio::net::TcpListener;
+
+        use crate::alerts::WebhookConfig;
+        use crate::config::WebhookFormat;
+
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec_clone = Arc::clone(&received);
+        let hook_app = Router::new().route(
+            "/hook",
+            post(move |body: Bytes| {
+                let rec = Arc::clone(&rec_clone);
+                async move {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                        rec.lock().unwrap_or_else(|p| p.into_inner()).push(v);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hook_addr = listener.local_addr()?;
+        let hook_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, hook_app).await;
+        });
+
+        let (alerts, alert_worker) = AlertService::with_webhook(WebhookConfig {
+            url: format!("http://{hook_addr}/hook"),
+            format: WebhookFormat::Json,
+            queue_capacity: 8,
+            timeout: Duration::from_secs(2),
+            retry_delay: Duration::from_millis(5),
+        })?;
+        let app = router(store.clone(), Arc::new(Notify::new()), alerts.clone());
+
+        // Exact shape emitted by m1_ingestion_rust::models::RunTelemetry.
+        let m1_telemetry = json!({
+            "run_id": "run-public_permits-1735820000000000000",
+            "source": "public_permits",
+            "pulled": 50,
+            "inserted": 45,
+            "skipped_duplicates": 3,
+            "malformed": 2,
+            "null_rate": 0.35,
+            "drift_alerts": [
+                { "kind": "zero_records", "source": "public_permits" },
+                {
+                    "kind": "volume_drop",
+                    "source": "public_permits",
+                    "current_count": 50,
+                    "baseline_avg": 200.0,
+                    "drop_pct": 75.0
+                },
+                {
+                    "kind": "null_rate_spike",
+                    "source": "public_permits",
+                    "current_null_rate": 0.35,
+                    "baseline_null_rate": 0.05
+                }
+            ],
+            "duration_ms": 142
+        });
+
+        let (status, _) =
+            send_json(&app, Method::POST, "/telemetry", m1_telemetry.to_string()).await?;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        drop(app);
+        drop(alerts);
+        alert_worker.finish().await;
+        hook_server.abort();
+        store.close().await;
+
+        let captured = received.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0],
+            json!({
+                "event": "drift_detected",
+                "run_id": "run-public_permits-1735820000000000000",
+                "source": "public_permits",
+                "alert_count": 3
+            })
+        );
+        assert!(!captured[0].to_string().contains("baseline_avg"));
         Ok(())
     }
 

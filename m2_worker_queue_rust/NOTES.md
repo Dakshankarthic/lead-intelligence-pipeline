@@ -72,4 +72,15 @@
   - Module 5 (Akil) endpoint is still pending / not yet provided; configure via `LLM_SERVICE_URL`.
   - Single real Windows console `Ctrl+C` was verified automatically (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent`): Worker 1 exited `0`, released the waiting job back to `pending`, Worker 2 recovered `0` stuck jobs, completed all 3 (`done: 3`), and exited `0` on `Ctrl+C`.
   - Double real Windows console `Ctrl+C` was verified automatically (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent` while flushing a drift alert to an unreachable local port): Worker stayed alive after the first `Ctrl+C`, logged `"second Ctrl+C received; exiting immediately"` on the second, and exited `130`.
-  - Real Slack webhook test was skipped (`ALERT_WEBHOOK_URL` was not set in the environment). Real Slack webhooks and real Module 5 remain unverified; `contracts/contracts.json` was not read during this standalone run.
+  - Real Slack webhook test was skipped (`ALERT_WEBHOOK_URL` was not set in the environment). Real Slack webhooks remain unverified.
+
+## Module 5 & Team Contract Verification (`akilradheswar/m5-llm-orchestrator`, `contracts/contracts.json`, `m1_ingestion_rust`)
+
+- **Analyzed `akilradheswar/m5-llm-orchestrator` (read-only)**: Full findings and recommended HTTP adapter contract live in `M5_INTEGRATION_ANALYSIS.md`.
+  - Module 5 currently has **no HTTP server** and exposes `process_request(user_text)` for intent classification (`sales`, `support`, `lead_qualification`, `other`), not entity-resolution candidate matching (`MATCH`, `NO_MATCH`, `UNKNOWN`).
+  - Module 5's worst-case internal timeout (`20s` × failover × repair = `80s`, up to ~`304s` with internal 429 retries) exceeds M2's default `REQUEST_TIMEOUT_MS = 60000`, and overlapping retries can amplify upstream calls up to `9×`. Recommended keeping retry ownership in M2 and bounding M5 latency below `45s`.
+  - Module 5's in-memory `manual_review_queue` is non-persistent and its `redact_pii()` does not redact company names or street addresses; M2 remains the durable source of truth and keeps logs/errors/alerts PII-free.
+  - Module 2 keeps its `HttpHandler` contract faithful to the entity-resolution spec rather than guessing an unagreed adapter format.
+- **Aligned with `contracts/contracts.json` (`RawRecord`)**: Updated `IncomingData.company_hint` and `IncomingData.address` to required nullable strings (`Option<String>` via `required_nullable_string`), matching `m1_ingestion_rust::models::RawRecord`. `content_hash` still accepts uppercase or lowercase 64-char ASCII hex (note: `contracts.json` describes lowercase SHA-256 hex digest).
+- **Verified against `m1_ingestion_rust::models::RunTelemetry`**: Added `post_telemetry_accepts_exact_m1_run_telemetry_shape` covering `null_rate: 0.35`, `zero_records`, `volume_drop`, and `null_rate_spike` alerts; verified `202` and privacy-safe `drift_detected` webhook alert (`alert_count: 3`).
+- **Static production code audit**: Verified `0` occurrences of `.unwrap(`, `.expect(`, `panic!`, `todo!`, `unimplemented!`, or `unreachable!` outside `#[cfg(test)]`, and `0` payload/URL/PII leaks in production log statements.
