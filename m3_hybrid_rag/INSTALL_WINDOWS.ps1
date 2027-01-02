@@ -1,40 +1,41 @@
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $ProjectRoot
+Set-Location -LiteralPath $ProjectRoot
 
-Write-Host "Lead Engine — Hybrid RAG | Windows setup" -ForegroundColor Cyan
+Write-Host "Lead Engine - Hybrid RAG - Windows setup" -ForegroundColor Cyan
 
-try {
-    $pythonVersion = & py -3.11 --version 2>&1
-} catch {
-    throw "Python 3.11 was not found. Install Python 3.11 from python.org with the Python Launcher, then run this script again."
+$launcher = Get-Command py -ErrorAction SilentlyContinue
+if (-not $launcher) {
+    throw "Python Launcher was not found. Install Python 3.11 and enable the py launcher."
 }
+$pythonVersion = & py -3.11 --version 2>&1
 if ($LASTEXITCODE -ne 0 -or "$pythonVersion" -notmatch "Python 3\.11\.") {
     throw "Python 3.11 is required. Detected: $pythonVersion"
 }
 Write-Host "Using $pythonVersion" -ForegroundColor Green
 
-if (-not (Test-Path (Join-Path $ProjectRoot ".venv\Scripts\python.exe"))) {
+$Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $Python)) {
     & py -3.11 -m venv .venv
-    if ($LASTEXITCODE -ne 0) { throw "Could not create the Python virtual environment." }
+    if ($LASTEXITCODE -ne 0) { throw "Could not create the virtual environment." }
 }
 
-$Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 & $Python -m pip install --upgrade pip
 if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed." }
 & $Python -m pip install -r requirements.txt
-if ($LASTEXITCODE -ne 0) { throw "Runtime dependency installation failed. Keep the terminal output and share it for diagnosis." }
+if ($LASTEXITCODE -ne 0) { throw "Runtime dependency installation failed." }
 & $Python -m pip install -r requirements-test.txt
 if ($LASTEXITCODE -ne 0) { throw "Test dependency installation failed." }
 
-if (-not (Test-Path ".env")) {
-    Copy-Item ".env.example" ".env"
+if (-not (Test-Path -LiteralPath ".env")) {
+    Copy-Item -LiteralPath ".env.example" -Destination ".env"
     Write-Host "Created local .env from .env.example" -ForegroundColor Green
 }
-if (-not (Test-Path "data")) { New-Item -ItemType Directory -Path "data" | Out-Null }
+if (-not (Test-Path -LiteralPath "data")) {
+    New-Item -ItemType Directory -Path "data" | Out-Null
+}
 
-Write-Host "Running the automated test suite..." -ForegroundColor Cyan
+Write-Host "Running tests..." -ForegroundColor Cyan
 & $Python -m pytest -q
-if ($LASTEXITCODE -ne 0) { throw "Tests failed. Do not upload this version until the failures are resolved." }
-
-Write-Host "Setup complete. Run .\START_WINDOWS.ps1 to launch the local dashboard." -ForegroundColor Green
+if ($LASTEXITCODE -ne 0) { throw "Tests failed. Review the test output before running the application." }
+Write-Host "Setup complete. Run .\START_WINDOWS.ps1 to start the local dashboard." -ForegroundColor Green

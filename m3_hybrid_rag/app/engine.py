@@ -15,7 +15,7 @@ from .chunking import chunk_text
 from .config import Settings
 from .embeddings import OllamaEmbedder, SentenceTransformerEmbedder
 from .manifest import ManifestStore
-from .retrieval import BM25Index, mmr_rerank, reciprocal_rank_fusion
+from .retrieval import BM25Index, cross_encoder_rerank, mmr_rerank, reciprocal_rank_fusion
 from .schemas import RetrieveRequest, utc_now
 from .tokenization import count_tokens, tokenizer_mode
 from .vector_store import ChromaVectorStore
@@ -231,9 +231,26 @@ class HybridRetrievalEngine:
         else:
             fused = reciprocal_rank_fusion([bm25_results, vector_ranked], request.rrf_k)
             fused = [item for item in fused if item["chunk_id"] in chunk_by_id]
-            candidate_ids = [item["chunk_id"] for item in fused]
-            vectors = self.vector_store.get_embeddings(candidate_ids)
-            reranked = mmr_rerank(fused, query_vector, vectors, request.top_k, request.mmr_lambda)
+            import os
+            import logging
+            cross_encoder_enabled = os.getenv("M3_CROSS_ENCODER_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+            if cross_encoder_enabled:
+                try:
+                    reranked = cross_encoder_rerank(
+                        request.query,
+                        fused[:request.candidate_k],
+                        request.top_k,
+                        os.getenv("M3_CROSS_ENCODER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"),
+                    )
+                except Exception:
+                    logging.getLogger("m3").exception(
+                        "Cross-Encoder unavailable; abstaining instead of returning unverified fallback passages"
+                    )
+                    reranked = []
+            else:
+                candidate_ids = [item["chunk_id"] for item in fused]
+                vectors = self.vector_store.get_embeddings(candidate_ids)
+                reranked = mmr_rerank(fused, query_vector, vectors, request.top_k, request.mmr_lambda)
         max_rrf = max((item["rrf_score"] for item in fused), default=1.0) or 1.0
         selected: list[dict[str, Any]] = []
         total_tokens = 0
@@ -243,7 +260,15 @@ class HybridRetrievalEngine:
             # Never truncate evidence silently: skip a chunk that cannot fit in remaining budget.
             if not clean_text or token_count <= 0 or total_tokens + token_count > request.max_tokens:
                 continue
-            score = max(0.0, min(1.0, item["rrf_score"] / max_rrf))
+            if item.get("rerank_method") == "cross_encoder":
+                logit = float(item["cross_encoder_score"])
+                if logit >= 0:
+                    score = 1.0 / (1.0 + __import__("math").exp(-min(logit, 80.0)))
+                else:
+                    exp_value = __import__("math").exp(max(logit, -80.0))
+                    score = exp_value / (1.0 + exp_value)
+            else:
+                score = max(0.0, min(1.0, item["rrf_score"] / max_rrf))
             metadata = {
                 **item["metadata"],
                 "document_id": item["document_id"],
@@ -259,6 +284,8 @@ class HybridRetrievalEngine:
                     "rrf_score": round(item["rrf_score"], 6),
                     "vector_similarity": round(item.get("vector_similarity", 0.0), 4),
                     "mmr_score": round(item.get("mmr_score", 0.0), 4),
+                    "cross_encoder_logit": round(float(item.get("cross_encoder_score", 0.0)), 4),
+                    "cross_encoder_signal": round(float(score), 6) if item.get("rerank_method") == "cross_encoder" else None,
                 },
                 "retrieval_mode": request.retrieval_mode,
                 "retrieved_at": utc_now(),

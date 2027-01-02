@@ -36,7 +36,7 @@ Supported upload extensions include PDF, DOCX, TXT, Markdown, HTML, JSON, JSONL/
 |---|---|---|
 | POST | `/api/v1/integrations/module1/raw-records/import-jsonl` | Upload one `.jsonl`/`.ndjson` file (5 MB maximum) |
 | POST | `/api/v1/integrations/module1/raw-records` | Import a JSON list of up to 500 `RawRecord` objects |
-| POST | `/api/v1/integrations/module1/sqlite/sync` | Read-only pull from configured M1 SQLite; `max_records` range: 1 to 50,000 |
+| POST | `/api/v1/integrations/module1/sqlite/sync` | Read-only pull from configured M1 SQLite; `max_records` 1–50,000 |
 | POST | `/api/v1/integrations/module4/matches` | Apply up to 1,000 confirmed M4 mappings |
 
 ## Retrieval and evaluation
@@ -59,7 +59,42 @@ Supported upload extensions include PDF, DOCX, TXT, Markdown, HTML, JSON, JSONL/
   "candidate_k": 40,
   "rrf_k": 60,
   "mmr_lambda": 0.92,
-  "filters": {
-    "document_type": "source_record"
-  }
+  "filters": {"document_type": "source_record"}
 }
+```
+
+Allowed `retrieval_mode` values: `hybrid`, `bm25`, `vector`. `top_k` range: 1–30. `max_tokens` range: 64–32,000. `candidate_k` range: 5–200. `rrf_k` range: 1–200. `mmr_lambda` range: 0.0–1.0. Supported scalar metadata filters: `source`, `document_type`, `industry`, `country`, `city`.
+
+### ContextChunks response
+
+The response must retain the shared `ContextChunks` envelope: `query_id`, `chunks`, `total_tokens`. Each chunk contains `text`, `source`, `score`, and `metadata`. See `contracts/contracts.json` at the repository root for the schema.
+
+The displayed/UI `score` is a relative retrieval ranking value, not calibrated confidence. Consumers must not display it as a probability.
+
+## PowerShell example
+
+With M3 running:
+
+```powershell
+$body = @{
+  query = "warehouse expansion loading dock permit"
+  retrieval_mode = "hybrid"
+  top_k = 5
+  max_tokens = 4000
+  filters = @{ document_type = "source_record" }
+} | ConvertTo-Json -Depth 8
+
+Invoke-RestMethod -Uri "http://127.0.0.1:8787/api/v1/retrieve" `
+  -Method Post -ContentType "application/json" -Body $body
+```
+
+For the full request/response schemas, open `/docs` against the running local server.
+
+
+### Retrieval relevance gate
+
+Hybrid mode can apply the Cross-Encoder configured by `M3_CROSS_ENCODER_MODEL`. Candidate logits below `M3_CROSS_ENCODER_MIN_LOGIT` are rejected. The default is `0.0`; tune it using a separate human-labelled validation set. A raw logit or sigmoid-transformed display signal is not a calibrated probability. If the configured model cannot load, hybrid retrieval abstains rather than silently returning unrelated MMR fallback passages.
+
+### Benchmark isolation
+
+The 25-query benchmark and retrieval ablation idempotently seed the bundled demonstration corpus and retrieve only records whose `source` is `synthetic_demo`. Imported M1 records therefore cannot pollute benchmark relevance judgments. Benchmark results remain synthetic development measurements, not production accuracy claims.

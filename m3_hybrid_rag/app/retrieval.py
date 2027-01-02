@@ -72,6 +72,56 @@ def reciprocal_rank_fusion(rankings: list[list[dict[str, Any]]], rrf_k: int = 60
     return sorted(fused.values(), key=lambda item: item["rrf_score"], reverse=True)
 
 
+# Optional Cross-Encoder reranking. Raw logits are relevance signals, not
+# calibrated probabilities or confidence percentages.
+_CROSS_ENCODER_MODEL = None
+_CROSS_ENCODER_LOCK = __import__("threading").RLock()
+
+
+def cross_encoder_rerank(
+    query: str,
+    candidates: list[dict[str, Any]],
+    top_k: int,
+    model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    min_logit: float | None = None,
+    model: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Jointly score query/passage pairs and reject candidates below a raw-logit gate.
+
+    The default threshold is configurable with M3_CROSS_ENCODER_MIN_LOGIT.
+    It is an initial rejection heuristic, not a calibrated relevance probability.
+    The optional model argument exists for deterministic unit testing.
+    """
+    global _CROSS_ENCODER_MODEL
+    import os
+
+    if not candidates or top_k <= 0:
+        return []
+
+    threshold = float(
+        min_logit if min_logit is not None
+        else os.getenv("M3_CROSS_ENCODER_MIN_LOGIT", "0.0")
+    )
+
+    scorer = model
+    if scorer is None:
+        with _CROSS_ENCODER_LOCK:
+            if _CROSS_ENCODER_MODEL is None:
+                from sentence_transformers import CrossEncoder
+                _CROSS_ENCODER_MODEL = CrossEncoder(model_name, device="cpu")
+            scorer = _CROSS_ENCODER_MODEL
+
+    pairs = [(query, str(item.get("text", ""))) for item in candidates]
+    scores = scorer.predict(pairs, show_progress_bar=False)
+    ranked = sorted(zip(candidates, scores), key=lambda pair: float(pair[1]), reverse=True)
+    accepted = [
+        {**item, "cross_encoder_score": float(score), "rerank_method": "cross_encoder"}
+        for item, score in ranked
+        if float(score) >= threshold
+    ]
+    return accepted[:top_k]
+
+
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     denom = float(np.linalg.norm(a) * np.linalg.norm(b))
     return float(np.dot(a, b) / denom) if denom else 0.0
