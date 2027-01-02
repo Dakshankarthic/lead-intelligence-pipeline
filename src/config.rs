@@ -4,7 +4,10 @@ use thiserror::Error;
 pub struct Config {
     pub concurrency: usize,
     pub requests_per_second: u32,
+    pub burst: u32,
     pub max_retries: u32,
+    pub backoff_base_ms: u64,
+    pub backoff_max_ms: u64,
     pub max_records_per_run: usize,
 }
 
@@ -13,7 +16,10 @@ impl Default for Config {
         Self {
             concurrency: 4,
             requests_per_second: 5,
+            burst: 1,
             max_retries: 3,
+            backoff_base_ms: 1000,
+            backoff_max_ms: 60_000,
             max_records_per_run: 1000,
         }
     }
@@ -23,6 +29,12 @@ impl Default for Config {
 pub enum ConfigError {
     #[error("{field} must be greater than zero")]
     MustBePositive { field: &'static str },
+
+    #[error("{max_field} must be greater than or equal to {min_field}")]
+    InvalidRange {
+        min_field: &'static str,
+        max_field: &'static str,
+    },
 }
 
 impl Config {
@@ -35,6 +47,25 @@ impl Config {
         if self.requests_per_second == 0 {
             return Err(ConfigError::MustBePositive {
                 field: "requests_per_second",
+            });
+        }
+        if self.burst == 0 {
+            return Err(ConfigError::MustBePositive { field: "burst" });
+        }
+        if self.backoff_base_ms == 0 {
+            return Err(ConfigError::MustBePositive {
+                field: "backoff_base_ms",
+            });
+        }
+        if self.backoff_max_ms == 0 {
+            return Err(ConfigError::MustBePositive {
+                field: "backoff_max_ms",
+            });
+        }
+        if self.backoff_max_ms < self.backoff_base_ms {
+            return Err(ConfigError::InvalidRange {
+                min_field: "backoff_base_ms",
+                max_field: "backoff_max_ms",
             });
         }
         if self.max_records_per_run == 0 {
@@ -55,7 +86,10 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.concurrency, 4);
         assert_eq!(config.requests_per_second, 5);
+        assert_eq!(config.burst, 1);
         assert_eq!(config.max_retries, 3);
+        assert_eq!(config.backoff_base_ms, 1000);
+        assert_eq!(config.backoff_max_ms, 60_000);
         assert_eq!(config.max_records_per_run, 1000);
         assert_eq!(config.validate(), Ok(()));
     }
@@ -109,5 +143,71 @@ mod tests {
                 field: "max_records_per_run",
             })
         );
+    }
+
+    #[test]
+    fn burst_zero_is_invalid() {
+        let config = Config {
+            burst: 0,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::MustBePositive { field: "burst" })
+        );
+    }
+
+    #[test]
+    fn backoff_base_ms_zero_is_invalid() {
+        let config = Config {
+            backoff_base_ms: 0,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::MustBePositive {
+                field: "backoff_base_ms",
+            })
+        );
+    }
+
+    #[test]
+    fn backoff_max_ms_zero_is_invalid() {
+        let config = Config {
+            backoff_max_ms: 0,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::MustBePositive {
+                field: "backoff_max_ms",
+            })
+        );
+    }
+
+    #[test]
+    fn backoff_max_less_than_base_is_invalid() {
+        let config = Config {
+            backoff_base_ms: 5000,
+            backoff_max_ms: 1000,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidRange {
+                min_field: "backoff_base_ms",
+                max_field: "backoff_max_ms",
+            })
+        );
+    }
+
+    #[test]
+    fn backoff_max_equal_to_base_is_valid() {
+        let config = Config {
+            backoff_base_ms: 2000,
+            backoff_max_ms: 2000,
+            ..Config::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
     }
 }
