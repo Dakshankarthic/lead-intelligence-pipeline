@@ -52,3 +52,12 @@
 - **Webhook delivery**: Runs in its own task with `Policy::none()` (no redirects), `.no_proxy()`, `5s` timeout, and `3` tries. Failures are logged without the URL, response body, or raw `reqwest::Error`. If `ALERT_WEBHOOK_URL` is unset, startup logs a warning and continues in log-only mode.
 - **Settings scope**: Added `ALERT_WEBHOOK_URL` (optional, redacted in `Debug`) and `ALERT_WEBHOOK_FORMAT` (default `slack`; accepts `slack` or `json`) to `AppSettings`. Numeric env overrides (`MAX_RECORDS_PER_RUN`, etc.) remain in `Config` defaults for now.
 - **Privacy**: Alerts contain only `job_id`, `error_code`, and counts (or `run_id`, `source`, and `alert_count` for drift; `error_code` only for `worker_stopped`).
+
+## Stage 5 (Graceful Shutdown)
+
+- **Cancellation token**: Uses `tokio_util::sync::CancellationToken` (`tokio-util` `0.7.20`) so both Ctrl+C and tests share the same shutdown path.
+- **Unstarted vs in-flight jobs**: A claimed job waiting on the rate limiter exits via `biased; select!` and calls `JobStore::release_unstarted(id)`, returning to `pending` and restoring `attempts` (`MAX(attempts - 1, 0)`). Once `handler.execute()` starts, it finishes and saves its result or retry (keeping its attempt count), while no new claims or retries start.
+- **Delayed retries on shutdown**: `wait_when_idle` wakes immediately on `shutdown.cancelled()` and exits without running pending retries (leaving them `pending` with their `next_attempt_at` intact).
+- **Bounded HTTP shutdown**: `axum::serve(...).with_graceful_shutdown(...)` stops accepting new connections immediately, and `api::finish_server_shutdown` aborts the server task after `5s` so slow or idle HTTP clients cannot block exit forever.
+- **Bounded alert flush**: `flush_failure_summary()` runs after all in-flight worker tasks complete, all sender clones are dropped, and `AlertWorker::finish_with_timeout(5s)` aborts the webhook task if a dead webhook stalls exit.
+- **Double Ctrl+C (Windows)**: First `tokio::signal::ctrl_c()` cancels the token for graceful shutdown (exit `0`). Second `ctrl_c()` logs an error and calls `std::process::exit(130)` immediately; any `processing` jobs are handled by `recover_interrupted` on next startup.

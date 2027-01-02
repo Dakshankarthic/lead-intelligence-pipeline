@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -10,7 +11,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
 
 use crate::alerts::AlertService;
 use crate::job::{Decision, Job, JobStatus};
@@ -135,6 +137,34 @@ pub fn router(store: JobStore, wake: Arc<Notify>, alerts: AlertService) -> Route
         .route("/telemetry", post(post_telemetry))
         .route("/health", get(health))
         .with_state(state)
+}
+
+/// Waits up to `limit` for the HTTP server task to finish graceful shutdown.
+/// Aborts the server task if slow or idle clients keep connections open past `limit`.
+pub async fn finish_server_shutdown(
+    mut server_task: JoinHandle<std::io::Result<()>>,
+    limit: Duration,
+) -> bool {
+    match tokio::time::timeout(limit, &mut server_task).await {
+        Ok(Ok(Ok(()))) => true,
+        Ok(Ok(Err(err))) => {
+            error!(error = %err, "http server failed during shutdown");
+            false
+        }
+        Ok(Err(_)) => {
+            error!("http server task terminated unexpectedly during shutdown");
+            false
+        }
+        Err(_) => {
+            warn!(
+                timeout_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                "timed out waiting for slow http clients; aborting server"
+            );
+            server_task.abort();
+            let _ = server_task.await;
+            true
+        }
+    }
 }
 
 async fn submit_job(
@@ -781,6 +811,41 @@ mod tests {
             })
         );
         assert!(!captured[0].to_string().contains("do-not-leak"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_idle_http_client_cannot_block_shutdown_forever() -> TestResult {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::Instant;
+        use tokio_util::sync::CancellationToken;
+
+        let (_dir, store, app) = setup_app().await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(server_shutdown.cancelled_owned())
+                .await
+        });
+
+        // Open a partial HTTP request and hold it open without finishing or closing.
+        let mut client = TcpStream::connect(addr).await?;
+        client
+            .write_all(b"POST /jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+            .await?;
+
+        let start = Instant::now();
+        shutdown.cancel();
+        let ok = finish_server_shutdown(server_task, Duration::from_millis(80)).await;
+        assert!(ok);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        drop(client);
+        store.close().await;
         Ok(())
     }
 }

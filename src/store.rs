@@ -294,6 +294,29 @@ impl JobStore {
         ensure_transitioned(result.rows_affected(), id, JobStatus::Pending)
     }
 
+    /// Returns a claimed-but-unsent job back to `pending` without consuming an attempt.
+    pub async fn release_unstarted(&self, id: &str) -> Result<(), StoreError> {
+        let now = now_unix_ms();
+
+        let result = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = 'pending',
+                attempts = MAX(attempts - 1, 0),
+                next_attempt_at = ?1,
+                updated_at = ?1
+            WHERE id = ?2
+              AND status = 'processing'
+            "#,
+        )
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        ensure_transitioned(result.rows_affected(), id, JobStatus::Pending)
+    }
+
     pub async fn recover_interrupted(
         &self,
         max_retries: u32,
@@ -1005,6 +1028,38 @@ mod tests {
                 .await,
             Err(StoreError::InvalidTransition { .. })
         ));
+
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_unstarted_restores_attempt_and_requires_processing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+
+        store.enqueue(&make_job("j1", 1)).await?;
+        assert!(matches!(
+            store.release_unstarted("j1").await,
+            Err(StoreError::InvalidTransition { .. })
+        ));
+
+        let claimed = store
+            .claim_next(far_future_ms())
+            .await?
+            .ok_or("expected j1")?;
+        assert_eq!(claimed.attempts, 1);
+
+        store.release_unstarted("j1").await?;
+        let stored = store.get_job("j1").await?.ok_or("expected j1")?;
+        assert_eq!(stored.status, JobStatus::Pending);
+        assert_eq!(stored.attempts, 0);
+
+        let reclaimed = store
+            .claim_next(far_future_ms())
+            .await?
+            .ok_or("expected j1 reclaimed")?;
+        assert_eq!(reclaimed.attempts, 1);
 
         store.close().await;
         Ok(())

@@ -21,6 +21,7 @@ pub const MIN_JOBS_FOR_FAILURE_RATE: u64 = 20;
 pub const DEFAULT_ALERT_QUEUE_CAPACITY: usize = 64;
 pub const DEFAULT_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_WEBHOOK_RETRY_DELAY: Duration = Duration::from_millis(100);
+pub const DEFAULT_ALERT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_WEBHOOK_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -85,6 +86,22 @@ pub struct AlertWorker {
 impl AlertWorker {
     pub async fn finish(self) {
         let _ = self.handle.await;
+    }
+
+    /// Waits up to `limit` for queued alerts to drain. Returns `false` if aborted on timeout.
+    pub async fn finish_with_timeout(mut self, limit: Duration) -> bool {
+        match tokio::time::timeout(limit, &mut self.handle).await {
+            Ok(_) => true,
+            Err(_) => {
+                self.handle.abort();
+                let _ = self.handle.await;
+                warn!(
+                    timeout_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                    "timed out flushing alerts during shutdown; exiting"
+                );
+                false
+            }
+        }
     }
 }
 

@@ -3,15 +3,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use worker::alerts::{AlertService, AlertWorker, WebhookConfig};
+use worker::alerts::{AlertService, AlertWorker, DEFAULT_ALERT_FLUSH_TIMEOUT, WebhookConfig};
 use worker::api;
 use worker::config::{AppSettings, Config, HandlerKind};
 use worker::handler::{JobHandler, MockHandler};
 use worker::http_handler::HttpHandler;
 use worker::store::JobStore;
 use worker::worker::{WorkerError, WorkerPool};
+
+const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -65,9 +68,7 @@ async fn main() -> ExitCode {
         Err(err) => {
             error!(error = %err, "failed to open job store");
             drop(alerts);
-            if let Some(worker) = alert_worker {
-                worker.finish().await;
-            }
+            flush_alerts(alert_worker).await;
             return ExitCode::FAILURE;
         }
     };
@@ -89,9 +90,7 @@ async fn main() -> ExitCode {
             let Some(url) = settings.llm_service_url.clone() else {
                 error!("LLM_SERVICE_URL is required when HANDLER=http");
                 drop(alerts);
-                if let Some(worker) = alert_worker {
-                    worker.finish().await;
-                }
+                flush_alerts(alert_worker).await;
                 store.close().await;
                 return ExitCode::FAILURE;
             };
@@ -101,9 +100,7 @@ async fn main() -> ExitCode {
                 Err(err) => {
                     error!(error = %err, "failed to initialize http handler");
                     drop(alerts);
-                    if let Some(worker) = alert_worker {
-                        worker.finish().await;
-                    }
+                    flush_alerts(alert_worker).await;
                     store.close().await;
                     return ExitCode::FAILURE;
                 }
@@ -124,15 +121,17 @@ async fn run_server<H>(
 where
     H: JobHandler + Send + Sync + 'static,
 {
+    let shutdown = CancellationToken::new();
+    let signal_task = spawn_ctrl_c_handler(shutdown.clone());
+
     let exit_code = {
         let pool = match WorkerPool::with_alerts(store.clone(), handler, config, alerts.clone()) {
             Ok(pool) => Arc::new(pool),
             Err(err) => {
                 error!(error = %err, "failed to create worker pool");
+                signal_task.abort();
                 drop(alerts);
-                if let Some(worker) = alert_worker {
-                    worker.finish().await;
-                }
+                flush_alerts(alert_worker).await;
                 store.close().await;
                 return ExitCode::FAILURE;
             }
@@ -143,10 +142,9 @@ where
             Err(err) => {
                 error!(bind_addr = %settings.bind_addr, error = %err, "failed to bind http listener");
                 drop(pool);
+                signal_task.abort();
                 drop(alerts);
-                if let Some(worker) = alert_worker {
-                    worker.finish().await;
-                }
+                flush_alerts(alert_worker).await;
                 store.close().await;
                 return ExitCode::FAILURE;
             }
@@ -156,39 +154,103 @@ where
         info!(bind_addr = %settings.bind_addr, "http server listening");
 
         let worker_pool = Arc::clone(&pool);
-        let mut worker_task = tokio::spawn(async move { worker_pool.run_service().await });
-        let server_future = axum::serve(listener, router);
+        let worker_shutdown = shutdown.clone();
+        let mut worker_task =
+            tokio::spawn(
+                async move { worker_pool.run_service_with_shutdown(worker_shutdown).await },
+            );
+
+        let server_shutdown = shutdown.clone();
+        let mut server_task = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(server_shutdown.cancelled_owned())
+                .await
+        });
 
         tokio::select! {
-            serve_res = server_future => {
-                worker_task.abort();
-                let _ = worker_task.await;
-                if let Err(err) = serve_res {
-                    error!(error = %err, "http server failed");
-                    ExitCode::FAILURE
-                } else {
+            _ = shutdown.cancelled() => {
+                let server_ok = api::finish_server_shutdown(server_task, HTTP_SHUTDOWN_TIMEOUT).await;
+                let worker_ok = match worker_task.await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(err)) => {
+                        let error_code = worker_error_code(&err);
+                        error!(error = %err, "worker stopped with error during shutdown");
+                        alerts.record_worker_stopped(error_code);
+                        false
+                    }
+                    Err(_) => {
+                        error!("worker task terminated unexpectedly during shutdown");
+                        alerts.record_worker_stopped("worker_panicked");
+                        false
+                    }
+                };
+                if server_ok && worker_ok {
                     ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
                 }
             }
+            serve_res = &mut server_task => {
+                shutdown.cancel();
+                let _ = worker_task.await;
+                if let Ok(Err(err)) = serve_res {
+                    error!(error = %err, "http server failed");
+                } else if serve_res.is_err() {
+                    error!("http server task terminated unexpectedly");
+                }
+                ExitCode::FAILURE
+            }
             worker_res = &mut worker_task => {
-                let error_code = match worker_res {
+                shutdown.cancel();
+                let error_code = match &worker_res {
                     Ok(Ok(())) => "worker_unexpected_stop",
-                    Ok(Err(WorkerError::Store(_))) => "store_error",
-                    Ok(Err(WorkerError::Config(_))) => "config_error",
-                    Ok(Err(WorkerError::SemaphoreClosed)) => "semaphore_closed",
-                    Ok(Err(WorkerError::TaskJoin)) => "task_join",
+                    Ok(Err(err)) => worker_error_code(err),
                     Err(_) => "worker_panicked",
                 };
                 alerts.record_worker_stopped(error_code);
+                let _ = api::finish_server_shutdown(server_task, HTTP_SHUTDOWN_TIMEOUT).await;
                 ExitCode::FAILURE
             }
         }
     };
 
     drop(alerts);
-    if let Some(worker) = alert_worker {
-        worker.finish().await;
-    }
+    flush_alerts(alert_worker).await;
     store.close().await;
+    signal_task.abort();
+    let _ = signal_task.await;
+    info!("shutdown complete");
     exit_code
+}
+
+fn spawn_ctrl_c_handler(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!(
+                "Ctrl+C received; starting graceful shutdown (press Ctrl+C again to exit immediately)"
+            );
+            shutdown.cancel();
+        }
+        if tokio::signal::ctrl_c().await.is_ok() {
+            error!("second Ctrl+C received; exiting immediately");
+            std::process::exit(130);
+        }
+    })
+}
+
+fn worker_error_code(err: &WorkerError) -> &'static str {
+    match err {
+        WorkerError::Store(_) => "store_error",
+        WorkerError::Config(_) => "config_error",
+        WorkerError::SemaphoreClosed => "semaphore_closed",
+        WorkerError::TaskJoin => "task_join",
+    }
+}
+
+async fn flush_alerts(alert_worker: Option<AlertWorker>) {
+    if let Some(worker) = alert_worker {
+        worker
+            .finish_with_timeout(DEFAULT_ALERT_FLUSH_TIMEOUT)
+            .await;
+    }
 }

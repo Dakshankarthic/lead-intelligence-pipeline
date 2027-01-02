@@ -6,6 +6,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::alerts::AlertService;
@@ -86,14 +87,34 @@ where
     }
 
     pub async fn run_drain(&self) -> Result<(), WorkerError> {
-        self.run_loop(RunMode::Drain).await
+        self.run_loop(RunMode::Drain, CancellationToken::new())
+            .await
+    }
+
+    pub async fn run_drain_with_shutdown(
+        &self,
+        shutdown: CancellationToken,
+    ) -> Result<(), WorkerError> {
+        self.run_loop(RunMode::Drain, shutdown).await
     }
 
     pub async fn run_service(&self) -> Result<(), WorkerError> {
-        self.run_loop(RunMode::Service).await
+        self.run_loop(RunMode::Service, CancellationToken::new())
+            .await
     }
 
-    async fn run_loop(&self, mode: RunMode) -> Result<(), WorkerError> {
+    pub async fn run_service_with_shutdown(
+        &self,
+        shutdown: CancellationToken,
+    ) -> Result<(), WorkerError> {
+        self.run_loop(RunMode::Service, shutdown).await
+    }
+
+    async fn run_loop(
+        &self,
+        mode: RunMode,
+        shutdown: CancellationToken,
+    ) -> Result<(), WorkerError> {
         let report = self
             .store
             .recover_interrupted(self.config.max_retries)
@@ -112,55 +133,124 @@ where
         let mut tasks: JoinSet<Result<(), StoreError>> = JoinSet::new();
         let mut started_ids: HashSet<String> = HashSet::new();
         let mut started_ids_vec: Vec<String> = Vec::new();
+        let mut first_error: Option<WorkerError> = None;
 
         loop {
             while let Some(joined) = tasks.try_join_next() {
-                handle_task_join(joined)?;
+                if let Err(err) = handle_task_join(joined) {
+                    first_error = Some(err);
+                    break;
+                }
+            }
+            if first_error.is_some() || shutdown.is_cancelled() {
+                break;
             }
 
             let permit = match Arc::clone(&semaphore).try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(TryAcquireError::NoPermits) => {
-                    if let Some(joined) = tasks.join_next().await {
-                        handle_task_join(joined)?;
+                    tokio::select! {
+                        maybe_joined = tasks.join_next() => {
+                            if let Some(joined) = maybe_joined
+                                && let Err(err) = handle_task_join(joined)
+                            {
+                                first_error = Some(err);
+                                break;
+                            }
+                        }
+                        _ = shutdown.cancelled() => {
+                            break;
+                        }
                     }
                     continue;
                 }
-                Err(TryAcquireError::Closed) => return Err(WorkerError::SemaphoreClosed),
+                Err(TryAcquireError::Closed) => {
+                    first_error = Some(WorkerError::SemaphoreClosed);
+                    break;
+                }
             };
 
+            if shutdown.is_cancelled() {
+                drop(permit);
+                break;
+            }
+
             let at_limit = started_ids.len() >= self.config.max_records_per_run;
-            let maybe_claimed = if at_limit {
+            let claim_res = if at_limit {
                 self.store
                     .claim_next_from(now_unix_ms(), &started_ids_vec)
-                    .await?
+                    .await
             } else {
-                self.store.claim_next(now_unix_ms()).await?
+                self.store.claim_next(now_unix_ms()).await
+            };
+
+            let maybe_claimed = match claim_res {
+                Ok(claimed) => claimed,
+                Err(err) => {
+                    drop(permit);
+                    first_error = Some(WorkerError::Store(err));
+                    break;
+                }
             };
 
             match maybe_claimed {
                 Some(claimed) => {
+                    if shutdown.is_cancelled() {
+                        if let Err(err) = self.store.release_unstarted(&claimed.job.id).await {
+                            first_error = Some(WorkerError::Store(err));
+                        }
+                        drop(permit);
+                        break;
+                    }
                     if started_ids.insert(claimed.job.id.clone()) {
                         started_ids_vec.push(claimed.job.id.clone());
                     }
-                    self.spawn_job(&mut tasks, permit, claimed);
+                    self.spawn_job(&mut tasks, permit, claimed, shutdown.clone());
                 }
                 None => {
                     drop(permit);
-                    if at_limit && self.store.has_pending_not_in(&started_ids_vec).await? {
-                        self.alerts.record_record_limit_reached(
-                            self.config.max_records_per_run,
-                            started_ids.len(),
-                        );
+                    if at_limit {
+                        match self.store.has_pending_not_in(&started_ids_vec).await {
+                            Ok(true) => self.alerts.record_record_limit_reached(
+                                self.config.max_records_per_run,
+                                started_ids.len(),
+                            ),
+                            Ok(false) => {}
+                            Err(err) => {
+                                first_error = Some(WorkerError::Store(err));
+                                break;
+                            }
+                        }
                     }
-                    if self
-                        .wait_when_idle(mode, &mut tasks, at_limit, &started_ids_vec)
-                        .await?
+                    match self
+                        .wait_when_idle(mode, &mut tasks, at_limit, &started_ids_vec, &shutdown)
+                        .await
                     {
-                        return Ok(());
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(err) => {
+                            first_error = Some(err);
+                            break;
+                        }
                     }
                 }
             }
+        }
+
+        // Wait for all in-flight tasks to finish saving results or releasing unstarted jobs.
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(err) = handle_task_join(joined)
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+
+        self.alerts.flush_failure_summary();
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -169,6 +259,7 @@ where
         tasks: &mut JoinSet<Result<(), StoreError>>,
         permit: OwnedSemaphorePermit,
         claimed: ClaimedJob,
+        shutdown: CancellationToken,
     ) {
         let store = self.store.clone();
         let handler = Arc::clone(&self.handler);
@@ -178,21 +269,30 @@ where
         let alerts = self.alerts.clone();
 
         tasks.spawn(async move {
-            let result =
-                execute_claimed_job(store, handler, rate_limiter, config, alerts, claimed).await;
+            let result = execute_claimed_job(
+                store,
+                handler,
+                rate_limiter,
+                config,
+                alerts,
+                claimed,
+                shutdown,
+            )
+            .await;
             drop(permit);
             wake.notify_one();
             result
         });
     }
 
-    /// Returns `Ok(true)` when drain mode is finished.
+    /// Returns `Ok(true)` when the loop should exit (drain finished or shutdown cancelled).
     async fn wait_when_idle(
         &self,
         mode: RunMode,
         tasks: &mut JoinSet<Result<(), StoreError>>,
         at_limit: bool,
         started_ids_vec: &[String],
+        shutdown: &CancellationToken,
     ) -> Result<bool, WorkerError> {
         let next_due = if at_limit {
             self.store.next_pending_at_from(started_ids_vec).await?
@@ -207,23 +307,30 @@ where
                     RunMode::Drain => Ok(true),
                     RunMode::Service => {
                         tokio::select! {
-                            _ = self.wake.notified() => {}
-                            _ = sleep(SERVICE_IDLE_POLL) => {}
+                            biased;
+                            _ = shutdown.cancelled() => Ok(true),
+                            _ = self.wake.notified() => Ok(false),
+                            _ = sleep(SERVICE_IDLE_POLL) => Ok(false),
+                        }
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => Ok(true),
+                    maybe_joined = tasks.join_next() => {
+                        if let Some(joined) = maybe_joined {
+                            handle_task_join(joined)?;
                         }
                         Ok(false)
                     }
                 }
             }
-            None => {
-                if let Some(joined) = tasks.join_next().await {
-                    handle_task_join(joined)?;
-                }
-                Ok(false)
-            }
             Some(due_ms) => {
                 let wait_ms = due_ms.saturating_sub(now_unix_ms());
                 if wait_ms <= 0 {
-                    return Ok(false);
+                    return Ok(shutdown.is_cancelled());
                 }
                 let sleep_for = Duration::from_millis(
                     u64::try_from(wait_ms)
@@ -232,15 +339,17 @@ where
                 );
 
                 tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => Ok(true),
                     maybe_joined = tasks.join_next(), if !tasks.is_empty() => {
                         if let Some(joined) = maybe_joined {
                             handle_task_join(joined)?;
                         }
+                        Ok(false)
                     }
-                    _ = self.wake.notified() => {}
-                    _ = sleep(sleep_for) => {}
+                    _ = self.wake.notified() => Ok(false),
+                    _ = sleep(sleep_for) => Ok(false),
                 }
-                Ok(false)
             }
         }
     }
@@ -253,6 +362,7 @@ async fn execute_claimed_job<H>(
     config: Config,
     alerts: AlertService,
     claimed: ClaimedJob,
+    shutdown: CancellationToken,
 ) -> Result<(), StoreError>
 where
     H: JobHandler + Send + Sync + 'static,
@@ -260,7 +370,21 @@ where
     let job_id = claimed.job.id.clone();
     let attempts = claimed.attempts;
 
-    rate_limiter.acquire().await;
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            store.release_unstarted(&job_id).await?;
+            info!(job_id = %job_id, status = "pending", latency_ms = 0u64);
+            return Ok(());
+        }
+        _ = rate_limiter.acquire() => {}
+    }
+
+    if shutdown.is_cancelled() {
+        store.release_unstarted(&job_id).await?;
+        info!(job_id = %job_id, status = "pending", latency_ms = 0u64);
+        return Ok(());
+    }
 
     let attempt_timeout = Duration::from_millis(config.request_timeout_ms);
     let job_for_task = claimed.job;
@@ -942,6 +1066,333 @@ mod tests {
         assert_eq!(captured[0]["job_id"], "stuck-exhausted");
         assert_eq!(captured[0]["error_code"], "interrupted_max_attempts");
         assert_eq!(captured[0]["failed_count"], 1);
+        Ok(())
+    }
+
+    struct NotifyingSlowHandler {
+        started: Arc<Notify>,
+        delay: Duration,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl JobHandler for NotifyingSlowHandler {
+        async fn execute(&self, job: &Job) -> Result<JobResult, JobError> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(job.id.clone());
+            self.started.notify_waiters();
+            sleep(self.delay).await;
+            Ok(match_result())
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_when_idle_exits_cleanly() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+        let pool = WorkerPool::new(store.clone(), MockHandler::succeeding(), fast_config(1))?;
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.clone();
+
+        let task = tokio::spawn(async move { pool.run_service_with_shutdown(cancel).await });
+        sleep(Duration::from_millis(30)).await;
+        shutdown.cancel();
+
+        timeout(Duration::from_secs(2), task).await???;
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_in_flight_call_finishes_and_saves_result() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+        store.enqueue(&make_job("in-flight")).await?;
+
+        let started = Arc::new(Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler = NotifyingSlowHandler {
+            started: Arc::clone(&started),
+            delay: Duration::from_millis(120),
+            seen,
+        };
+        let pool = WorkerPool::new(store.clone(), handler, fast_config(1))?;
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.clone();
+
+        let task = tokio::spawn(async move { pool.run_service_with_shutdown(cancel).await });
+        timeout(Duration::from_secs(2), started.notified()).await?;
+        shutdown.cancel();
+
+        timeout(Duration::from_secs(2), task).await???;
+        let stored = store
+            .get_job("in-flight")
+            .await?
+            .ok_or("expected in-flight")?;
+        assert_eq!(stored.status, JobStatus::Done);
+        assert_eq!(stored.attempts, 1);
+        assert_eq!(stored.result, Some(match_result()));
+
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_while_waiting_for_rate_limiter_restores_attempt() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+        store.enqueue(&make_job("j1")).await?;
+        store.enqueue(&make_job("j2")).await?;
+
+        let handler = MockHandler::with_result(match_result());
+        let config = Config {
+            concurrency: 2,
+            requests_per_second: 1,
+            burst: 1,
+            max_retries: 2,
+            request_timeout_ms: 5_000,
+            backoff_base_ms: 10,
+            backoff_max_ms: 50,
+            max_records_per_run: 100,
+        };
+        let pool = WorkerPool::new(store.clone(), handler.clone(), config)?;
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.clone();
+
+        let task = tokio::spawn(async move { pool.run_service_with_shutdown(cancel).await });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let j1 = store.get_job("j1").await?;
+            let j2 = store.get_job("j2").await?;
+            if let (Some(j1), Some(j2)) = (j1, j2)
+                && j1.status == JobStatus::Done
+                && j2.status == JobStatus::Processing
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for j2 to enter rate-limiter wait".into());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        let start_cancel = Instant::now();
+        shutdown.cancel();
+        timeout(Duration::from_secs(2), task).await???;
+        assert!(start_cancel.elapsed() < Duration::from_millis(600));
+        assert_eq!(handler.call_count(), 1);
+
+        let j1 = store.get_job("j1").await?.ok_or("expected j1")?;
+        let j2 = store.get_job("j2").await?.ok_or("expected j2")?;
+        assert_eq!(j1.status, JobStatus::Done);
+        assert_eq!(j1.attempts, 1);
+        assert_eq!(j2.status, JobStatus::Pending);
+        assert_eq!(j2.attempts, 0);
+
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_delayed_retries_stops_without_starting_retry() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+        store.enqueue(&make_job("delayed-job")).await?;
+
+        let handler = MockHandler::scripted(vec![
+            Err(JobError::RateLimited {
+                retry_after: Some(Duration::from_secs(5)),
+            }),
+            Ok(match_result()),
+        ]);
+        let pool = WorkerPool::new(store.clone(), handler.clone(), fast_config(2))?;
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.clone();
+
+        let task = tokio::spawn(async move { pool.run_service_with_shutdown(cancel).await });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(job) = store.get_job("delayed-job").await?
+                && job.status == JobStatus::Pending
+                && job.attempts == 1
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for retry release".into());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        let start_cancel = Instant::now();
+        shutdown.cancel();
+        timeout(Duration::from_secs(2), task).await???;
+        assert!(start_cancel.elapsed() < Duration::from_secs(1));
+        assert_eq!(handler.call_count(), 1);
+
+        let job = store
+            .get_job("delayed-job")
+            .await?
+            .ok_or("expected delayed-job")?;
+        assert_eq!(job.status, JobStatus::Pending);
+        assert_eq!(job.attempts, 1);
+        assert!(job.next_attempt_at > now_unix_ms());
+
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_dead_webhook_flushes_summary_within_time_limit() -> TestResult {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use tokio::net::TcpListener;
+
+        use crate::alerts::WebhookConfig;
+        use crate::config::WebhookFormat;
+
+        let dir = tempfile::tempdir()?;
+        let store = JobStore::open(dir.path().join("jobs.db")).await?;
+        for i in 1..=6 {
+            store.enqueue(&make_job(&format!("fail-{i}"))).await?;
+        }
+
+        let dead_app = Router::new().route(
+            "/hook",
+            post(|| async {
+                sleep(Duration::from_secs(5)).await;
+                StatusCode::INTERNAL_SERVER_ERROR
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let dead_addr = listener.local_addr()?;
+        let dead_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, dead_app).await;
+        });
+
+        let (alerts, alert_worker) = AlertService::with_webhook(WebhookConfig {
+            url: format!("http://{dead_addr}/hook"),
+            format: WebhookFormat::Slack,
+            queue_capacity: 16,
+            timeout: Duration::from_secs(2),
+            retry_delay: Duration::from_millis(10),
+        })?;
+
+        let pool = WorkerPool::with_alerts(
+            store.clone(),
+            MockHandler::failing(JobError::Permanent("bad".to_string())),
+            fast_config(0),
+            alerts.clone(),
+        )?;
+        pool.run_drain_with_shutdown(CancellationToken::new())
+            .await?;
+
+        assert_eq!(alerts.stats().summary_sent_for_total, 6);
+        drop(pool);
+        drop(alerts);
+
+        let flush_start = Instant::now();
+        let drained = alert_worker
+            .finish_with_timeout(Duration::from_millis(120))
+            .await;
+        assert!(!drained);
+        assert!(flush_start.elapsed() < Duration::from_millis(500));
+
+        dead_server.abort();
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_then_restart_loses_or_redoes_no_jobs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("jobs.db");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        {
+            let store = JobStore::open(&db_path).await?;
+            store.enqueue(&make_job("j0-done")).await?;
+            let claimed = store
+                .claim_next(now_unix_ms() + 1_000)
+                .await?
+                .ok_or("expected j0-done")?;
+            store.mark_done(&claimed.job.id, &match_result()).await?;
+
+            store.enqueue(&make_job("j1-inflight")).await?;
+            store.enqueue(&make_job("j2-waiting")).await?;
+            store.enqueue(&make_job("j3-pending")).await?;
+
+            let started = Arc::new(Notify::new());
+            let handler = NotifyingSlowHandler {
+                started: Arc::clone(&started),
+                delay: Duration::from_millis(120),
+                seen: Arc::clone(&seen),
+            };
+            let config = Config {
+                concurrency: 2,
+                requests_per_second: 1,
+                burst: 1,
+                max_retries: 2,
+                request_timeout_ms: 5_000,
+                backoff_base_ms: 10,
+                backoff_max_ms: 50,
+                max_records_per_run: 100,
+            };
+            let pool = WorkerPool::new(store.clone(), handler, config)?;
+            let shutdown = CancellationToken::new();
+            let cancel = shutdown.clone();
+            let task = tokio::spawn(async move { pool.run_service_with_shutdown(cancel).await });
+
+            timeout(Duration::from_secs(2), started.notified()).await?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(j2) = store.get_job("j2-waiting").await?
+                    && j2.status == JobStatus::Processing
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for j2-waiting".into());
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+
+            shutdown.cancel();
+            timeout(Duration::from_secs(2), task).await???;
+            store.close().await;
+        }
+
+        // Restart and finish the rest.
+        let reopened = JobStore::open(&db_path).await?;
+        let restart_pool = WorkerPool::new(
+            reopened.clone(),
+            RecordingHandler {
+                seen: Arc::clone(&seen),
+            },
+            fast_config(2),
+        )?;
+        restart_pool.run_drain().await?;
+
+        assert_eq!(
+            reopened.counts().await?,
+            StatusCounts {
+                done: 4,
+                ..StatusCounts::default()
+            }
+        );
+
+        let executed = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(!executed.iter().any(|id| id == "j0-done"));
+        assert_eq!(executed.iter().filter(|id| *id == "j1-inflight").count(), 1);
+        assert_eq!(executed.iter().filter(|id| *id == "j2-waiting").count(), 1);
+        assert_eq!(executed.iter().filter(|id| *id == "j3-pending").count(), 1);
+        assert_eq!(executed.len(), 3);
+
+        reopened.close().await;
         Ok(())
     }
 }
