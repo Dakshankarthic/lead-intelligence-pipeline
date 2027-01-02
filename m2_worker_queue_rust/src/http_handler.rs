@@ -36,8 +36,27 @@ impl std::fmt::Debug for HttpHandler {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum WireDecision {
+    Match,
+    NoMatch,
+    Unknown,
+    ManualReview,
+}
+
+impl From<WireDecision> for Decision {
+    fn from(wire: WireDecision) -> Self {
+        match wire {
+            WireDecision::Match => Self::Match,
+            WireDecision::NoMatch => Self::NoMatch,
+            WireDecision::Unknown | WireDecision::ManualReview => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct Module5Response {
-    decision: Decision,
+    decision: WireDecision,
     match_confidence: Option<f64>,
     reason_codes: Vec<String>,
 }
@@ -99,14 +118,15 @@ fn parse_module5_response(bytes: &[u8]) -> Result<JobResult, JobError> {
     let parsed: Module5Response =
         serde_json::from_slice(bytes).map_err(|_| JobError::InvalidResponse)?;
 
-    let match_confidence = match (parsed.decision, parsed.match_confidence) {
+    let decision: Decision = parsed.decision.into();
+    let match_confidence = match (decision, parsed.match_confidence) {
         (Decision::Unknown, None) => 0.0,
         (_, Some(score)) if score.is_finite() && (0.0..=1.0).contains(&score) => score,
         _ => return Err(JobError::InvalidResponse),
     };
 
     Ok(JobResult {
-        decision: parsed.decision,
+        decision,
         match_confidence,
         reason_codes: parsed.reason_codes,
     })
@@ -369,6 +389,38 @@ mod tests {
                 decision: Decision::Unknown,
                 match_confidence: 0.0,
                 reason_codes: vec!["LOW_CONFIDENCE".to_string()],
+            })
+        );
+
+        state
+            .set_response(
+                AxumStatus::OK,
+                Vec::new(),
+                r#"{"decision":"MANUAL_REVIEW","reason_codes":["NEEDS_HUMAN"]}"#,
+            )
+            .await;
+        assert_eq!(
+            handler.execute(&job).await,
+            Ok(JobResult {
+                decision: Decision::Unknown,
+                match_confidence: 0.0,
+                reason_codes: vec!["NEEDS_HUMAN".to_string()],
+            })
+        );
+
+        state
+            .set_response(
+                AxumStatus::OK,
+                Vec::new(),
+                r#"{"decision":"MANUAL_REVIEW","match_confidence":0.65,"reason_codes":["NEEDS_HUMAN"]}"#,
+            )
+            .await;
+        assert_eq!(
+            handler.execute(&job).await,
+            Ok(JobResult {
+                decision: Decision::Unknown,
+                match_confidence: 0.65,
+                reason_codes: vec!["NEEDS_HUMAN".to_string()],
             })
         );
 

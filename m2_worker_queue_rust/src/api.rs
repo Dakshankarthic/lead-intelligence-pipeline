@@ -20,7 +20,8 @@ use crate::store::JobStore;
 
 const MIN_FUZZY_SCORE: f64 = 0.60;
 const MAX_FUZZY_SCORE: f64 = 0.90;
-const JOB_ID_HEX_LEN: usize = 64;
+const SHA256_HEX_LEN: usize = 64;
+const SUPPORTED_SCHEMA_VERSION: &str = "1.0";
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -173,10 +174,24 @@ async fn submit_job(
 ) -> Result<(StatusCode, Json<SubmitJobResponse>), ApiError> {
     let req: SubmitJobRequest = parse_json_body(&body)?;
 
-    if !is_valid_job_id(&req.job_id) {
+    if !is_valid_sha256_hex(&req.job_id) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_job_id",
+        ));
+    }
+
+    if req.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_schema_version",
+        ));
+    }
+
+    if !is_valid_sha256_hex(&req.content_hash) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_content_hash",
         ));
     }
 
@@ -325,8 +340,8 @@ fn parse_json_body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, ApiError> {
         .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload"))
 }
 
-fn is_valid_job_id(id: &str) -> bool {
-    id.len() == JOB_ID_HEX_LEN && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == SHA256_HEX_LEN && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn is_valid_fuzzy_score(score: f64) -> bool {
@@ -581,6 +596,46 @@ mod tests {
             .await?;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         }
+
+        // schema_version must be exactly "1.0"
+        for bad_version in ["", "0.9", "1.0.0", "2.0"] {
+            let mut body = sample_job_body(VALID_ID_C, 0.75);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("schema_version".to_string(), json!(bad_version));
+            }
+            let (status, text) = send_json(&app, Method::POST, "/jobs", body.to_string()).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text)?,
+                json!({ "error": "invalid_schema_version" })
+            );
+        }
+
+        // content_hash must be 64 hex characters
+        for bad_hash in [
+            "abc",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        ] {
+            let mut body = sample_job_body(VALID_ID_C, 0.75);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("content_hash".to_string(), json!(bad_hash));
+            }
+            let (status, text) = send_json(&app, Method::POST, "/jobs", body.to_string()).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text)?,
+                json!({ "error": "invalid_content_hash" })
+            );
+        }
+
+        // Uppercase 64-char hex content_hash accepted
+        let mut upper_hash = sample_job_body(VALID_ID_C, 0.75);
+        if let Some(obj) = upper_hash.as_object_mut() {
+            obj.insert("content_hash".to_string(), json!(VALID_ID_B));
+        }
+        let (ok_upper, _) = send_json(&app, Method::POST, "/jobs", upper_hash.to_string()).await?;
+        assert_eq!(ok_upper, StatusCode::ACCEPTED);
 
         store.close().await;
         Ok(())

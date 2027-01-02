@@ -19,8 +19,8 @@
 ## Stage 2 (HTTP API)
 
 - **`contracts.json` unavailable**: `/telemetry` assumes `run_id` and `source` are strings; `pulled`, `inserted`, `skipped_duplicates`, `malformed`, and `duration_ms` are unsigned integers (`u64`); `null_rate` is any JSON value; `drift_alerts` is an array (`Vec<Value>`). Unknown fields (including raw records) are rejected with `422`.
-- **`POST /jobs` validation**: Rejects unknown fields at both top level and inside `incoming`/`candidate`. `job_id` must be 64 ASCII hex characters (uppercase or lowercase); `fuzzy_score` must be finite and within `0.60..=0.90` inclusive. `schema_version` and `content_hash` are required strings (not further restricted here).
-- **Error body privacy**: Handlers deserialize raw `Bytes` with `serde_json::from_slice` and return static short error codes (`invalid_json`, `invalid_payload`, `invalid_job_id`, `invalid_fuzzy_score`, `job_not_found`, `store_error`), never echoing request bodies or serde messages.
+- **`POST /jobs` validation**: Rejects unknown fields at both top level and inside `incoming`/`candidate`. `job_id` and `content_hash` must be 64 ASCII hex characters (uppercase or lowercase); `schema_version` must be `"1.0"`; `fuzzy_score` must be finite and within `0.60..=0.90` inclusive.
+- **Error body privacy**: Handlers deserialize raw `Bytes` with `serde_json::from_slice` and return static short error codes (`invalid_json`, `invalid_payload`, `invalid_job_id`, `invalid_schema_version`, `invalid_content_hash`, `invalid_fuzzy_score`, `job_not_found`, `store_error`), never echoing request bodies or serde messages.
 - **`GET /jobs/{job_id}` fields**: Returns exactly the 8 contract fields. `record_id` and `business_id` are read from the stored job payload JSON (falling back to `""` only for legacy pre-Stage-2 rows). `error` is returned only when `status` is `failed`; `decision`, `match_confidence`, and `reason_codes` are populated only when `status` is `done`.
 - **Telemetry drift alerts**: Non-empty `drift_alerts` logs only a warning with `run_id`, `source`, and `drift_alert_count`. Webhook delivery is deferred to Stage 4.
 - **`HANDLER` default & startup**: Per the settings table, `HANDLER` defaults to `http`. Until Stage 3 adds the HTTP handler, starting without `HANDLER=mock` stops at startup with a clear error message and nonzero exit code.
@@ -32,9 +32,9 @@
 
 - **Module 5 code unavailable**: Request/response shape follows `MODULE2_PLAN.md` and is **unconfirmed** against real Module 5 code:
   - `POST` job JSON payload to `LLM_SERVICE_URL` with header `Idempotency-Key: <job_id>`.
-  - Expects JSON `{"decision": "MATCH" | "NO_MATCH" | "UNKNOWN", "match_confidence": 0.94, "reason_codes": ["..."]}`.
+  - Expects JSON `{"decision": "MATCH" | "NO_MATCH" | "UNKNOWN" | "MANUAL_REVIEW", "match_confidence": 0.94, "reason_codes": ["..."]}`.
   - Harmless extra fields in the response body are ignored (never stored or logged).
-  - `"MANUAL_REVIEW"` is not mapped yet; if real Module 5 returns `"MANUAL_REVIEW"`, confirm whether to map it to `UNKNOWN`.
+  - `"MANUAL_REVIEW"` is mapped to `UNKNOWN` via `WireDecision` (and may omit `match_confidence`, storing `0.0`).
 - **Confidence validation**: `MATCH` and `NO_MATCH` require a finite `match_confidence` in `0.0..=1.0`. `UNKNOWN` may omit it (or send `null`), in which case `0.0` is stored; if provided, it must also be finite in `0.0..=1.0`. Everything else returns `invalid_response` (non-retryable).
 - **TLS / redirects / proxy**: Uses `reqwest` (`0.13.6`) with `native-tls` (Windows Schannel — no extra system software required), `redirect::Policy::none()`, and `.no_proxy()`. Redirect responses (`3xx`) are treated as non-retryable `http_<status>`.
 - **`LLM_SERVICE_URL` privacy**: Required when `HANDLER=http` (default); redacted as `"<redacted>"` in `AppSettings`'s `Debug` impl and never logged or included in `reqwest` error messages. `HANDLER=mock` stays explicit with no automatic fallback.
@@ -66,10 +66,9 @@
 
 - **Added numeric env-var overrides**: Code review against the `MODULE2_PLAN.md` settings table noticed the 8 numeric settings (`CONCURRENCY`, `REQUESTS_PER_SECOND`, `BURST`, `MAX_RETRIES`, `MAX_RECORDS_PER_RUN`, `REQUEST_TIMEOUT_MS`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS`) were not yet loaded from environment variables. Added `Config::from_env()` / `Config::from_lookup()` and wired it in `main.rs`.
 - **Stage 6 tests added** (`tests/failure_scenarios.rs`): burst of `429`s recovery, mixed batch with webhook down confirming counts add up, and a real OS child-process crash/kill + restart test verifying already-done jobs are never redone and no job is lost.
-- **Known gaps / unverified items**:
-  - `stage 0` items 2–6 (moving into `lead-intelligence-pipeline` on `feature/module2-worker-queue` and pushing) are intentionally postponed/excluded.
-  - Real Module 5 source code and `contracts/contracts.json` were unavailable; both contracts are unconfirmed (`"MANUAL_REVIEW"` is not yet mapped to `UNKNOWN`, and `/telemetry` field types are assumed).
-  - Real Slack webhooks were never tested; webhook delivery was tested only against fake local `axum` servers.
-  - `POST /jobs` rejects unknown fields inside `incoming` and `candidate` as well as top level; `schema_version` and `content_hash` are required strings without extra format checks.
-  - `GET /jobs/{job_id}` returns `404` for invalid/non-64-hex IDs as well as unknown IDs.
-  - Ctrl+C terminal signal handling was verified via `CancellationToken` tests and double-Ctrl+C code review, not interactively in a real Windows console inside automation.
+- **Final polish on `module-2` (`m2_worker_queue_rust`)**:
+  - Mapped `MANUAL_REVIEW` from Module 5 to `UNKNOWN`.
+  - Restricted `schema_version` to `"1.0"` and `content_hash` to 64 ASCII hex characters on `POST /jobs`.
+  - Module 5 (Akil) endpoint is still pending / not yet provided; configure via `LLM_SERVICE_URL`.
+  - Single real Windows console `Ctrl+C` was verified automatically (`CREATE_NEW_CONSOLE` + `GenerateConsoleCtrlEvent`): Worker 1 exited `0`, released the waiting job back to `pending`, Worker 2 recovered `0` stuck jobs, completed all 3 (`done: 3`), and exited `0` on `Ctrl+C`. Double `Ctrl+C` (`exit 130`) remains verified by code review only.
+  - Real Slack webhooks and real Module 5 remain unverified; `contracts/contracts.json` was not read during this standalone run.

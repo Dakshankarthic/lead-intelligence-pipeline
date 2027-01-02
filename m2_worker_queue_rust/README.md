@@ -16,7 +16,7 @@ A Rust service (`worker`) built with `tokio`, `axum`, `sqlx` (SQLite in WAL mode
 - `src/rate_limit.rs` — reservation-based shared async token bucket (`acquire()` never holds a lock while sleeping).
 - `src/retry.rs` — overflow-safe exponential backoff (`base * 2^(attempts-1)`), `0–25%` jitter (floored), cap, and `Retry-After` floor (even above the cap).
 - `src/worker.rs` — concurrency-capped pool (`Semaphore`), rate limit + timeout per attempt, panic isolation (`handler_panicked`), `max_records_per_run` without stranding retries or touching unstarted jobs, drain and service modes, and `CancellationToken` shutdown.
-- `src/handler.rs` & `src/http_handler.rs` — `JobHandler` trait, scripted `MockHandler`, and `HttpHandler` (no redirects, no system proxy, `Idempotency-Key`, strict confidence validation).
+- `src/handler.rs` & `src/http_handler.rs` — `JobHandler` trait, scripted `MockHandler`, and `HttpHandler` (no redirects, no system proxy, `Idempotency-Key`, strict confidence validation, maps `MANUAL_REVIEW` to `UNKNOWN`).
 - `src/alerts.rs` — log-first, non-blocking (`try_send`) alert service and background webhook task (`5s` timeout, `3` tries, no redirects, 5-failure individual cap + idle summary, `> 20%` failure-rate alert after `20` finished jobs).
 - `src/api.rs` — `axum` endpoints with `deny_unknown_fields`, raw-`Bytes` parsing (error responses never echo request bodies), and bounded HTTP shutdown.
 - `src/config.rs` & `src/main.rs` — environment variable loading, startup validation, `LLM_SERVICE_URL` / `ALERT_WEBHOOK_URL` redaction, worker supervision, and double Ctrl+C shutdown.
@@ -123,7 +123,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/telemetry" -ContentTy
 
 ## HTTP API Summary
 
-- **`POST /jobs`** — requires the exact 8-field payload (unknown fields rejected with `422`), `job_id` of 64 ASCII hex chars (`422`), and `fuzzy_score` in `0.60..=0.90` inclusive (`422`). Returns `202` for new jobs and `200` (unchanged) for duplicate `job_id`. Response: `{"job_id": "...", "status": "..."}`.
+- **`POST /jobs`** — requires the exact 8-field payload (unknown fields rejected with `422`), `job_id` of 64 ASCII hex chars (`422`), `schema_version` of `"1.0"` (`422`), `content_hash` of 64 ASCII hex chars (`422`), and `fuzzy_score` in `0.60..=0.90` inclusive (`422`). Returns `202` for new jobs and `200` (unchanged) for duplicate `job_id`. Response: `{"job_id": "...", "status": "..."}`.
 - **`GET /jobs/{job_id}`** — returns `404` if unknown, or exactly:
   ```json
   {
@@ -145,4 +145,4 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/telemetry" -ContentTy
 
 - Job logs emit only `job_id`, `status`, `latency_ms`, and `decision`.
 - Stored `last_error` values and alert payloads use short codes and counts only — never request payloads, response bodies, panic messages, `LLM_SERVICE_URL`, or `ALERT_WEBHOOK_URL`.
-- HTTP error responses return static codes (`invalid_json`, `invalid_payload`, `invalid_job_id`, `invalid_fuzzy_score`, `job_not_found`, `store_error`).
+- HTTP error responses return static codes (`invalid_json`, `invalid_payload`, `invalid_job_id`, `invalid_schema_version`, `invalid_content_hash`, `invalid_fuzzy_score`, `job_not_found`, `store_error`).
