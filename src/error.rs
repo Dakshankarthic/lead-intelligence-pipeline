@@ -25,6 +25,16 @@ impl JobError {
             Self::Permanent(_) => false,
         }
     }
+
+    /// Returns a short, privacy-safe error code suitable for logs and `last_error`.
+    pub fn code(&self) -> String {
+        match self {
+            Self::RateLimited { .. } => "http_429".to_string(),
+            Self::Server { status } => format!("http_{status}"),
+            Self::Timeout => "timeout".to_string(),
+            Self::Permanent(_) => "permanent_error".to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +80,19 @@ mod tests {
     #[test]
     fn permanent_is_not_retryable() {
         assert!(!JobError::Permanent("bad input".to_string()).is_retryable());
+    }
+
+    #[test]
+    fn error_codes_are_short_and_privacy_safe() {
+        assert_eq!(
+            JobError::RateLimited { retry_after: None }.code(),
+            "http_429"
+        );
+        assert_eq!(JobError::Server { status: 503 }.code(), "http_503");
+        assert_eq!(JobError::Timeout.code(), "timeout");
+        assert_eq!(
+            JobError::Permanent("secret-payload".to_string()).code(),
+            "permanent_error"
+        );
     }
 }

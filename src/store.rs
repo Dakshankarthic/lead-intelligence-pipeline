@@ -7,7 +7,7 @@ use sqlx::sqlite::{
 };
 use thiserror::Error;
 
-use crate::job::{Job, JobStatus};
+use crate::job::{Job, JobResult, JobStatus};
 
 const MAX_CONNECTIONS: u32 = 5;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     payload TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    result TEXT,
     last_error TEXT,
     next_attempt_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
@@ -41,6 +42,16 @@ pub struct ClaimedJob {
     pub attempts: u32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredJob {
+    pub id: String,
+    pub status: JobStatus,
+    pub attempts: u32,
+    pub result: Option<JobResult>,
+    pub last_error: Option<String>,
+    pub next_attempt_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusCounts {
     pub pending: u64,
@@ -60,7 +71,7 @@ pub enum StoreError {
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
-    #[error("failed to serialize or parse job payload: {0}")]
+    #[error("failed to serialize or parse job JSON: {0}")]
     Payload(#[from] serde_json::Error),
 
     #[error("cannot transition job '{id}' to {target:?}: job not found or not in processing state")]
@@ -85,6 +96,7 @@ impl JobStore {
             .await?;
 
         sqlx::query(CREATE_JOBS_TABLE_SQL).execute(&pool).await?;
+        ensure_result_column(&pool).await?;
         sqlx::query(CREATE_JOBS_INDEX_SQL).execute(&pool).await?;
 
         Ok(Self { pool })
@@ -97,9 +109,9 @@ impl JobStore {
         let result = sqlx::query(
             r#"
             INSERT OR IGNORE INTO jobs (
-                id, payload, status, attempts, last_error, next_attempt_at, created_at, updated_at
+                id, payload, status, attempts, result, last_error, next_attempt_at, created_at, updated_at
             )
-            VALUES (?1, ?2, 'pending', 0, NULL, ?3, ?3, ?3)
+            VALUES (?1, ?2, 'pending', 0, NULL, NULL, ?3, ?3, ?3)
             "#,
         )
         .bind(&job.id)
@@ -153,24 +165,27 @@ impl JobStore {
         }))
     }
 
-    pub async fn mark_done(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn mark_done(&self, id: &str, result: &JobResult) -> Result<(), StoreError> {
+        let result_json = serde_json::to_string(result)?;
         let now = now_unix_ms();
 
-        let result = sqlx::query(
+        let update = sqlx::query(
             r#"
             UPDATE jobs
             SET status = 'done',
-                updated_at = ?1
-            WHERE id = ?2
+                result = ?1,
+                updated_at = ?2
+            WHERE id = ?3
               AND status = 'processing'
             "#,
         )
+        .bind(&result_json)
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await?;
 
-        ensure_transitioned(result.rows_affected(), id, JobStatus::Done)
+        ensure_transitioned(update.rows_affected(), id, JobStatus::Done)
     }
 
     pub async fn mark_failed(&self, id: &str, error: &str) -> Result<(), StoreError> {
@@ -230,8 +245,7 @@ impl JobStore {
     ) -> Result<RecoveryReport, StoreError> {
         let max_attempts = i64::from(max_retries) + 1;
         let now = now_unix_ms();
-        let exhausted_reason =
-            format!("interrupted during processing: max attempts ({max_attempts}) exhausted");
+        let exhausted_reason = "interrupted_max_attempts";
 
         let mut tx = self.pool.begin().await?;
 
@@ -261,7 +275,7 @@ impl JobStore {
               AND attempts >= ?3
             "#,
         )
-        .bind(&exhausted_reason)
+        .bind(exhausted_reason)
         .bind(now)
         .bind(max_attempts)
         .execute(&mut *tx)
@@ -271,6 +285,57 @@ impl JobStore {
         tx.commit().await?;
 
         Ok(RecoveryReport { requeued, failed })
+    }
+
+    pub async fn next_pending_at(&self) -> Result<Option<i64>, StoreError> {
+        let next_at: Option<i64> =
+            sqlx::query_scalar("SELECT MIN(next_attempt_at) FROM jobs WHERE status = 'pending'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(next_at)
+    }
+
+    pub async fn get_job(&self, id: &str) -> Result<Option<StoredJob>, StoreError> {
+        let maybe_row = sqlx::query(
+            r#"
+            SELECT id, status, attempts, result, last_error, next_attempt_at
+            FROM jobs
+            WHERE id = ?1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = maybe_row else {
+            return Ok(None);
+        };
+
+        let id: String = row.try_get("id")?;
+        let status_raw: String = row.try_get("status")?;
+        let attempts_i64: i64 = row.try_get("attempts")?;
+        let result_raw: Option<String> = row.try_get("result")?;
+        let last_error: Option<String> = row.try_get("last_error")?;
+        let next_attempt_at: i64 = row.try_get("next_attempt_at")?;
+
+        let status = parse_status(&status_raw)?;
+        let attempts = u32::try_from(attempts_i64).map_err(|_| StoreError::CorruptData {
+            field: "attempts",
+            value: attempts_i64.to_string(),
+        })?;
+        let result = match result_raw {
+            Some(json) => Some(serde_json::from_str(&json)?),
+            None => None,
+        };
+
+        Ok(Some(StoredJob {
+            id,
+            status,
+            attempts,
+            result,
+            last_error,
+            next_attempt_at,
+        }))
     }
 
     pub async fn counts(&self) -> Result<StatusCounts, StoreError> {
@@ -286,24 +351,18 @@ impl JobStore {
 
         let mut counts = StatusCounts::default();
         for row in rows {
-            let status: String = row.try_get("status")?;
+            let status_raw: String = row.try_get("status")?;
             let count_i64: i64 = row.try_get("count")?;
             let count = u64::try_from(count_i64).map_err(|_| StoreError::CorruptData {
                 field: "count",
                 value: count_i64.to_string(),
             })?;
 
-            match status.as_str() {
-                "pending" => counts.pending = count,
-                "processing" => counts.processing = count,
-                "done" => counts.done = count,
-                "failed" => counts.failed = count,
-                _ => {
-                    return Err(StoreError::CorruptData {
-                        field: "status",
-                        value: status,
-                    });
-                }
+            match parse_status(&status_raw)? {
+                JobStatus::Pending => counts.pending = count,
+                JobStatus::Processing => counts.processing = count,
+                JobStatus::Done => counts.done = count,
+                JobStatus::Failed => counts.failed = count,
             }
         }
 
@@ -312,6 +371,42 @@ impl JobStore {
 
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+}
+
+async fn ensure_result_column(pool: &SqlitePool) -> Result<(), StoreError> {
+    let rows = sqlx::query("PRAGMA table_info(jobs)")
+        .fetch_all(pool)
+        .await?;
+
+    let mut has_result = false;
+    for row in rows {
+        let name: String = row.try_get("name")?;
+        if name == "result" {
+            has_result = true;
+            break;
+        }
+    }
+
+    if !has_result {
+        sqlx::query("ALTER TABLE jobs ADD COLUMN result TEXT")
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(())
+}
+
+fn parse_status(raw: &str) -> Result<JobStatus, StoreError> {
+    match raw {
+        "pending" => Ok(JobStatus::Pending),
+        "processing" => Ok(JobStatus::Processing),
+        "done" => Ok(JobStatus::Done),
+        "failed" => Ok(JobStatus::Failed),
+        _ => Err(StoreError::CorruptData {
+            field: "status",
+            value: raw.to_string(),
+        }),
     }
 }
 
@@ -325,7 +420,7 @@ fn ensure_transitioned(rows_affected: u64, id: &str, target: JobStatus) -> Resul
     Ok(())
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
@@ -338,6 +433,8 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::job::Decision;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -346,6 +443,14 @@ mod tests {
         Job {
             id: id.to_string(),
             payload: json!({ "v": value }),
+        }
+    }
+
+    fn sample_result() -> JobResult {
+        JobResult {
+            decision: Decision::Match,
+            match_confidence: 0.92,
+            reason_codes: vec!["EXACT_NAME".to_string()],
         }
     }
 
@@ -386,6 +491,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrades_legacy_table_without_result_column() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy.db");
+
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let raw_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed')),
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                last_error TEXT,
+                next_attempt_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&raw_pool)
+        .await?;
+        raw_pool.close().await;
+
+        let store = JobStore::open(&db_path).await?;
+        store.enqueue(&make_job("legacy-1", 1)).await?;
+        let claimed = store
+            .claim_next(far_future_ms())
+            .await?
+            .ok_or("expected legacy job")?;
+        let expected = sample_result();
+        store.mark_done(&claimed.job.id, &expected).await?;
+
+        let stored = store
+            .get_job("legacy-1")
+            .await?
+            .ok_or("expected stored legacy job")?;
+        assert_eq!(stored.status, JobStatus::Done);
+        assert_eq!(stored.result, Some(expected));
+
+        store.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn duplicate_enqueue_is_ignored_and_never_resets() -> TestResult {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("jobs.db");
@@ -402,7 +557,8 @@ mod tests {
         assert_eq!(claimed.job.payload, json!({ "v": 1 }));
         assert_eq!(claimed.attempts, 1);
 
-        store.mark_done("j1").await?;
+        let expected = sample_result();
+        store.mark_done("j1", &expected).await?;
 
         assert!(!store.enqueue(&make_job("j1", 3)).await?);
         assert_eq!(
@@ -413,6 +569,8 @@ mod tests {
             }
         );
         assert_eq!(store.claim_next(far_future_ms()).await?, None);
+        let stored = store.get_job("j1").await?.ok_or("expected stored job j1")?;
+        assert_eq!(stored.result, Some(expected));
 
         store.close().await;
         Ok(())
@@ -422,6 +580,7 @@ mod tests {
     async fn done_job_not_claimed_after_reopening() -> TestResult {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("jobs.db");
+        let expected = sample_result();
 
         {
             let store = JobStore::open(&db_path).await?;
@@ -431,7 +590,7 @@ mod tests {
                 .await?
                 .ok_or("expected job j1 to be claimed")?;
             assert_eq!(claimed.job.id, "j1");
-            store.mark_done("j1").await?;
+            store.mark_done("j1", &expected).await?;
             store.close().await;
         }
 
@@ -444,6 +603,11 @@ mod tests {
                 ..StatusCounts::default()
             }
         );
+        let stored = reopened
+            .get_job("j1")
+            .await?
+            .ok_or("expected stored job j1")?;
+        assert_eq!(stored.result, Some(expected));
         reopened.close().await;
         Ok(())
     }
@@ -539,7 +703,7 @@ mod tests {
         let reason = fetch_last_error(&reopened, "j1")
             .await?
             .ok_or("expected failure reason")?;
-        assert!(!reason.is_empty());
+        assert_eq!(reason, "interrupted_max_attempts");
 
         // max_retries = 0 allows 1 total attempt.
         reopened.enqueue(&make_job("j2", 2)).await?;
@@ -565,7 +729,7 @@ mod tests {
         let reason2 = fetch_last_error(&reopened, "j2")
             .await?
             .ok_or("expected failure reason for j2")?;
-        assert!(!reason2.is_empty());
+        assert_eq!(reason2, "interrupted_max_attempts");
 
         reopened.close().await;
         Ok(())
@@ -587,10 +751,9 @@ mod tests {
             .ok_or("expected job j1 to be claimed")?;
         assert_eq!(first.attempts, 1);
 
-        store
-            .release_for_retry("j1", "rate limited", retry_at)
-            .await?;
+        store.release_for_retry("j1", "http_429", retry_at).await?;
 
+        assert_eq!(store.next_pending_at().await?, Some(retry_at));
         assert_eq!(store.claim_next(now).await?, None);
         assert_eq!(store.claim_next(retry_at - 1).await?, None);
 
@@ -600,6 +763,7 @@ mod tests {
             .ok_or("expected job j1 to be due at retry_at")?;
         assert_eq!(second.job.id, "j1");
         assert_eq!(second.attempts, 2);
+        assert_eq!(store.next_pending_at().await?, None);
 
         store.close().await;
         Ok(())
@@ -659,34 +823,37 @@ mod tests {
         let db_path = dir.path().join("jobs.db");
         let store = JobStore::open(&db_path).await?;
         let retry_at = far_future_ms();
+        let expected = sample_result();
 
         // Missing job
         assert!(matches!(
-            store.mark_done("missing").await,
+            store.mark_done("missing", &expected).await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
-            store.mark_failed("missing", "err").await,
+            store.mark_failed("missing", "http_500").await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
-            store.release_for_retry("missing", "err", retry_at).await,
+            store
+                .release_for_retry("missing", "http_500", retry_at)
+                .await,
             Err(StoreError::InvalidTransition { .. })
         ));
 
         // Pending job
         store.enqueue(&make_job("pending-job", 1)).await?;
         assert!(matches!(
-            store.mark_done("pending-job").await,
+            store.mark_done("pending-job", &expected).await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
-            store.mark_failed("pending-job", "err").await,
+            store.mark_failed("pending-job", "http_500").await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
             store
-                .release_for_retry("pending-job", "err", retry_at)
+                .release_for_retry("pending-job", "http_500", retry_at)
                 .await,
             Err(StoreError::InvalidTransition { .. })
         ));
@@ -696,18 +863,18 @@ mod tests {
             .claim_next(retry_at)
             .await?
             .ok_or("expected pending-job")?;
-        store.mark_done(&claimed_done.job.id).await?;
+        store.mark_done(&claimed_done.job.id, &expected).await?;
         assert!(matches!(
-            store.mark_done(&claimed_done.job.id).await,
+            store.mark_done(&claimed_done.job.id, &expected).await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
-            store.mark_failed(&claimed_done.job.id, "err").await,
+            store.mark_failed(&claimed_done.job.id, "http_500").await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
             store
-                .release_for_retry(&claimed_done.job.id, "err", retry_at)
+                .release_for_retry(&claimed_done.job.id, "http_500", retry_at)
                 .await,
             Err(StoreError::InvalidTransition { .. })
         ));
@@ -718,18 +885,20 @@ mod tests {
             .claim_next(retry_at)
             .await?
             .ok_or("expected failed-job")?;
-        store.mark_failed(&claimed_failed.job.id, "boom").await?;
+        store
+            .mark_failed(&claimed_failed.job.id, "permanent_error")
+            .await?;
         assert!(matches!(
-            store.mark_done(&claimed_failed.job.id).await,
+            store.mark_done(&claimed_failed.job.id, &expected).await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
-            store.mark_failed(&claimed_failed.job.id, "again").await,
+            store.mark_failed(&claimed_failed.job.id, "http_500").await,
             Err(StoreError::InvalidTransition { .. })
         ));
         assert!(matches!(
             store
-                .release_for_retry(&claimed_failed.job.id, "err", retry_at)
+                .release_for_retry(&claimed_failed.job.id, "http_500", retry_at)
                 .await,
             Err(StoreError::InvalidTransition { .. })
         ));

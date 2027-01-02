@@ -6,6 +6,7 @@ pub struct Config {
     pub requests_per_second: u32,
     pub burst: u32,
     pub max_retries: u32,
+    pub request_timeout_ms: u64,
     pub backoff_base_ms: u64,
     pub backoff_max_ms: u64,
     pub max_records_per_run: usize,
@@ -15,9 +16,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             concurrency: 4,
-            requests_per_second: 5,
+            requests_per_second: 1,
             burst: 1,
-            max_retries: 3,
+            max_retries: 2,
+            request_timeout_ms: 60_000,
             backoff_base_ms: 1000,
             backoff_max_ms: 60_000,
             max_records_per_run: 1000,
@@ -52,6 +54,11 @@ impl Config {
         if self.burst == 0 {
             return Err(ConfigError::MustBePositive { field: "burst" });
         }
+        if self.request_timeout_ms == 0 {
+            return Err(ConfigError::MustBePositive {
+                field: "request_timeout_ms",
+            });
+        }
         if self.backoff_base_ms == 0 {
             return Err(ConfigError::MustBePositive {
                 field: "backoff_base_ms",
@@ -85,9 +92,10 @@ mod tests {
     fn default_config_values_are_valid() {
         let config = Config::default();
         assert_eq!(config.concurrency, 4);
-        assert_eq!(config.requests_per_second, 5);
+        assert_eq!(config.requests_per_second, 1);
         assert_eq!(config.burst, 1);
-        assert_eq!(config.max_retries, 3);
+        assert_eq!(config.max_retries, 2);
+        assert_eq!(config.request_timeout_ms, 60_000);
         assert_eq!(config.backoff_base_ms, 1000);
         assert_eq!(config.backoff_max_ms, 60_000);
         assert_eq!(config.max_records_per_run, 1000);
@@ -154,6 +162,20 @@ mod tests {
         assert_eq!(
             config.validate(),
             Err(ConfigError::MustBePositive { field: "burst" })
+        );
+    }
+
+    #[test]
+    fn request_timeout_ms_zero_is_invalid() {
+        let config = Config {
+            request_timeout_ms: 0,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::MustBePositive {
+                field: "request_timeout_ms",
+            })
         );
     }
 

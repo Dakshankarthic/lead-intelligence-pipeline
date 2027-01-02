@@ -18,14 +18,11 @@ pub fn decide_retry(
     random_unit: f64,
 ) -> RetryDecision {
     if !error.is_retryable() {
-        return RetryDecision::Fail(format!("non-retryable error: {error}"));
+        return RetryDecision::Fail(error.code());
     }
 
     if attempts > config.max_retries {
-        return RetryDecision::Fail(format!(
-            "max retries ({}) exhausted after {attempts} attempts: {error}",
-            config.max_retries
-        ));
+        return RetryDecision::Fail(format!("max_retries_exhausted:{}", error.code()));
     }
 
     let exponent = attempts.saturating_sub(1);
@@ -134,7 +131,10 @@ mod tests {
 
     #[test]
     fn retry_after_is_respected_even_above_cap() {
-        let config = Config::default();
+        let config = Config {
+            max_retries: 3,
+            ..Config::default()
+        };
 
         let above_cap = JobError::RateLimited {
             retry_after: Some(Duration::from_secs(120)),
@@ -157,23 +157,23 @@ mod tests {
     fn permanent_and_non_5xx_errors_never_retry() {
         let config = Config::default();
 
-        assert!(matches!(
+        assert_eq!(
             decide_retry(
                 &JobError::Permanent("bad input".to_string()),
                 1,
                 &config,
                 0.0
             ),
-            RetryDecision::Fail(_)
-        ));
-        assert!(matches!(
+            RetryDecision::Fail("permanent_error".to_string())
+        );
+        assert_eq!(
             decide_retry(&JobError::Server { status: 400 }, 1, &config, 0.0),
-            RetryDecision::Fail(_)
-        ));
-        assert!(matches!(
+            RetryDecision::Fail("http_400".to_string())
+        );
+        assert_eq!(
             decide_retry(&JobError::Server { status: 404 }, 1, &config, 0.0),
-            RetryDecision::Fail(_)
-        ));
+            RetryDecision::Fail("http_404".to_string())
+        );
     }
 
     #[test]
