@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 
 use thiserror::Error;
@@ -9,13 +10,29 @@ pub const DEFAULT_HANDLER: &str = "http";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandlerKind {
     Mock,
+    Http,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub bind_addr: SocketAddr,
     pub db_path: String,
     pub handler: HandlerKind,
+    pub llm_service_url: Option<String>,
+}
+
+impl fmt::Debug for AppSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppSettings")
+            .field("bind_addr", &self.bind_addr)
+            .field("db_path", &self.db_path)
+            .field("handler", &self.handler)
+            .field(
+                "llm_service_url",
+                &self.llm_service_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -26,8 +43,14 @@ pub enum SettingsError {
     #[error("DB_PATH must not be empty")]
     EmptyDbPath,
 
-    #[error("HANDLER='{value}' is not supported yet; only HANDLER=mock works until Stage 3")]
+    #[error("HANDLER='{value}' is invalid; expected 'http' or 'mock'")]
     UnsupportedHandler { value: String },
+
+    #[error("LLM_SERVICE_URL is required when HANDLER=http")]
+    MissingLlmServiceUrl,
+
+    #[error("LLM_SERVICE_URL must be a valid http:// or https:// URL")]
+    InvalidLlmServiceUrl,
 }
 
 impl AppSettings {
@@ -52,8 +75,23 @@ impl AppSettings {
         let handler_raw = lookup("HANDLER").unwrap_or_else(|| DEFAULT_HANDLER.to_string());
         let handler = match handler_raw.as_str() {
             "mock" => HandlerKind::Mock,
+            "http" => HandlerKind::Http,
             _ => {
                 return Err(SettingsError::UnsupportedHandler { value: handler_raw });
+            }
+        };
+
+        let llm_service_url = match handler {
+            HandlerKind::Mock => None,
+            HandlerKind::Http => {
+                let raw = lookup("LLM_SERVICE_URL")
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or(SettingsError::MissingLlmServiceUrl)?;
+                if !is_valid_http_url(&raw) {
+                    return Err(SettingsError::InvalidLlmServiceUrl);
+                }
+                Some(raw)
             }
         };
 
@@ -61,8 +99,18 @@ impl AppSettings {
             bind_addr,
             db_path,
             handler,
+            llm_service_url,
         })
     }
+}
+
+fn is_valid_http_url(raw: &str) -> bool {
+    let has_scheme = raw.starts_with("http://") || raw.starts_with("https://");
+    let has_host = raw
+        .split_once("://")
+        .map(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
+        .unwrap_or(false);
+    has_scheme && has_host && !raw.chars().any(char::is_whitespace)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,14 +347,34 @@ mod tests {
     }
 
     #[test]
-    fn app_settings_requires_handler_mock_until_stage_3() {
-        let err = AppSettings::from_lookup(|_| None);
+    fn app_settings_requires_llm_url_for_http_and_redacts_in_debug() {
+        let missing = AppSettings::from_lookup(|_| None);
+        assert_eq!(missing, Err(SettingsError::MissingLlmServiceUrl));
+
+        let invalid_url = AppSettings::from_lookup(|key| match key {
+            "LLM_SERVICE_URL" => Some("ftp://secret.example.com/match".to_string()),
+            _ => None,
+        });
+        assert_eq!(invalid_url, Err(SettingsError::InvalidLlmServiceUrl));
+        assert!(
+            !format!("{invalid_url:?}").contains("secret.example.com"),
+            "error must not echo LLM_SERVICE_URL"
+        );
+
+        let valid = AppSettings::from_lookup(|key| match key {
+            "LLM_SERVICE_URL" => Some("http://127.0.0.1:9000/match".to_string()),
+            _ => None,
+        });
         assert_eq!(
-            err,
-            Err(SettingsError::UnsupportedHandler {
-                value: "http".to_string(),
+            valid,
+            Ok(AppSettings {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+                db_path: "jobs.db".to_string(),
+                handler: HandlerKind::Http,
+                llm_service_url: Some("http://127.0.0.1:9000/match".to_string()),
             })
         );
+        assert!(!format!("{valid:?}").contains("127.0.0.1:9000"));
 
         let unknown = AppSettings::from_lookup(|key| {
             if key == "HANDLER" {
@@ -338,6 +406,7 @@ mod tests {
                 bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
                 db_path: "jobs.db".to_string(),
                 handler: HandlerKind::Mock,
+                llm_service_url: None,
             })
         );
 
@@ -353,6 +422,7 @@ mod tests {
                 bind_addr: SocketAddr::from(([127, 0, 0, 1], 9090)),
                 db_path: "custom.db".to_string(),
                 handler: HandlerKind::Mock,
+                llm_service_url: None,
             })
         );
     }

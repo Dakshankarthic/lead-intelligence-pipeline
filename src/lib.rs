@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod handler;
+pub mod http_handler;
 pub mod job;
 pub mod rate_limit;
 pub mod retry;

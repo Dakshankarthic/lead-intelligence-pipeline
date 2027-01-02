@@ -13,6 +13,12 @@ pub enum JobError {
     #[error("request timed out")]
     Timeout,
 
+    #[error("connection error: {code}")]
+    Connection { code: &'static str },
+
+    #[error("invalid response")]
+    InvalidResponse,
+
     #[error("permanent failure: {0}")]
     Permanent(String),
 }
@@ -20,9 +26,9 @@ pub enum JobError {
 impl JobError {
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::RateLimited { .. } | Self::Timeout => true,
+            Self::RateLimited { .. } | Self::Timeout | Self::Connection { .. } => true,
             Self::Server { status } => (500..=599).contains(status),
-            Self::Permanent(_) => false,
+            Self::InvalidResponse | Self::Permanent(_) => false,
         }
     }
 
@@ -32,6 +38,8 @@ impl JobError {
             Self::RateLimited { .. } => "http_429".to_string(),
             Self::Server { status } => format!("http_{status}"),
             Self::Timeout => "timeout".to_string(),
+            Self::Connection { code } => (*code).to_string(),
+            Self::InvalidResponse => "invalid_response".to_string(),
             Self::Permanent(_) => "permanent_error".to_string(),
         }
     }
@@ -90,6 +98,21 @@ mod tests {
         );
         assert_eq!(JobError::Server { status: 503 }.code(), "http_503");
         assert_eq!(JobError::Timeout.code(), "timeout");
+        assert!(
+            JobError::Connection {
+                code: "connection_refused"
+            }
+            .is_retryable()
+        );
+        assert_eq!(
+            JobError::Connection {
+                code: "connection_refused"
+            }
+            .code(),
+            "connection_refused"
+        );
+        assert!(!JobError::InvalidResponse.is_retryable());
+        assert_eq!(JobError::InvalidResponse.code(), "invalid_response");
         assert_eq!(
             JobError::Permanent("secret-payload".to_string()).code(),
             "permanent_error"

@@ -27,3 +27,17 @@
 - **Worker supervision**: `main.rs` runs the worker pool in service mode beside `axum::serve`. If the worker exits (with an error, panic, or unexpectedly), the API server stops immediately and the process exits nonzero.
 - **`BIND_ADDR` and `DB_PATH`**: Default to `127.0.0.1:8080` and `jobs.db`, overridable by environment variables.
 - **HTTP tests**: Use `tower::ServiceExt::oneshot` against temporary SQLite files (no real API calls or open network ports).
+
+## Stage 3 (Calling Module 5 — Unconfirmed Contract)
+
+- **Module 5 code unavailable**: Request/response shape follows `MODULE2_PLAN.md` and is **unconfirmed** against real Module 5 code:
+  - `POST` job JSON payload to `LLM_SERVICE_URL` with header `Idempotency-Key: <job_id>`.
+  - Expects JSON `{"decision": "MATCH" | "NO_MATCH" | "UNKNOWN", "match_confidence": 0.94, "reason_codes": ["..."]}`.
+  - Harmless extra fields in the response body are ignored (never stored or logged).
+  - `"MANUAL_REVIEW"` is not mapped yet; if real Module 5 returns `"MANUAL_REVIEW"`, confirm whether to map it to `UNKNOWN`.
+- **Confidence validation**: `MATCH` and `NO_MATCH` require a finite `match_confidence` in `0.0..=1.0`. `UNKNOWN` may omit it (or send `null`), in which case `0.0` is stored; if provided, it must also be finite in `0.0..=1.0`. Everything else returns `invalid_response` (non-retryable).
+- **TLS / redirects / proxy**: Uses `reqwest` (`0.13.6`) with `native-tls` (Windows Schannel — no extra system software required), `redirect::Policy::none()`, and `.no_proxy()`. Redirect responses (`3xx`) are treated as non-retryable `http_<status>`.
+- **`LLM_SERVICE_URL` privacy**: Required when `HANDLER=http` (default); redacted as `"<redacted>"` in `AppSettings`'s `Debug` impl and never logged or included in `reqwest` error messages. `HANDLER=mock` stays explicit with no automatic fallback.
+- **Connection error codes**: Transport failures map to retryable `JobError::Connection { code }` using static codes derived from `std::io::ErrorKind` (`connection_refused`, `connection_reset`, `connection_aborted`, `not_connected`, `unexpected_eof`, `addr_not_available`, `broken_pipe`, `io_error`, `connect_error`, `body_read_error`, `request_error`), while timeouts map to `timeout`.
+- **`Retry-After` parsing**: Supports both integer delay-seconds and HTTP-date values (via `httpdate`).
+- **Fake server testing**: Verified strictly against a local `axum` fake server on `127.0.0.1:0` with no real API calls.

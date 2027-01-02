@@ -1,12 +1,14 @@
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
 use worker::api;
-use worker::config::{AppSettings, Config};
-use worker::handler::MockHandler;
+use worker::config::{AppSettings, Config, HandlerKind};
+use worker::handler::{JobHandler, MockHandler};
+use worker::http_handler::HttpHandler;
 use worker::store::JobStore;
 use worker::worker::WorkerPool;
 
@@ -30,9 +32,7 @@ async fn main() -> ExitCode {
         error!(error = %err, "invalid configuration");
         return ExitCode::FAILURE;
     }
-    info!(?config, bind_addr = %settings.bind_addr, db_path = %settings.db_path, "configuration validated");
-
-    warn!("mock handler enabled; returning UNKNOWN");
+    info!(?config, bind_addr = %settings.bind_addr, db_path = %settings.db_path, handler = ?settings.handler, "configuration validated");
 
     let store = match JobStore::open(&settings.db_path).await {
         Ok(store) => store,
@@ -42,7 +42,41 @@ async fn main() -> ExitCode {
         }
     };
 
-    let pool = match WorkerPool::new(store.clone(), MockHandler::succeeding(), config) {
+    match settings.handler {
+        HandlerKind::Mock => {
+            warn!("mock handler enabled; returning UNKNOWN");
+            run_server(settings, config, store, MockHandler::succeeding()).await
+        }
+        HandlerKind::Http => {
+            let Some(url) = settings.llm_service_url.clone() else {
+                error!("LLM_SERVICE_URL is required when HANDLER=http");
+                store.close().await;
+                return ExitCode::FAILURE;
+            };
+            let timeout = Duration::from_millis(config.request_timeout_ms);
+            let handler = match HttpHandler::new(url, timeout) {
+                Ok(handler) => handler,
+                Err(err) => {
+                    error!(error = %err, "failed to initialize http handler");
+                    store.close().await;
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_server(settings, config, store, handler).await
+        }
+    }
+}
+
+async fn run_server<H>(
+    settings: AppSettings,
+    config: Config,
+    store: JobStore,
+    handler: H,
+) -> ExitCode
+where
+    H: JobHandler + Send + Sync + 'static,
+{
+    let pool = match WorkerPool::new(store.clone(), handler, config) {
         Ok(pool) => Arc::new(pool),
         Err(err) => {
             error!(error = %err, "failed to create worker pool");
